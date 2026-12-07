@@ -1,21 +1,23 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32" fill="none">
-  <style>
-    .bg { fill: #141418; stroke: #2b2b34; }
-    .fg { stroke: #f4f4f6; }
-    .dot { fill: #f4f4f6; }
-    @media (prefers-color-scheme: light) {
-      .bg { fill: #18181b; stroke: #18181b; }
-      .fg { stroke: #ffffff; }
-      .dot { fill: #ffffff; }
-    }
-  </style>
-  <rect class="bg" x="1" y="1" width="30" height="30" rx="8" stroke-width="1.5"/>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" fill="none">
+  <defs>
+    <linearGradient id="iosBlue" x1="8" y1="4" x2="56" y2="60" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#2E9BFF"/>
+      <stop offset="52%" stop-color="#007AFF"/>
+      <stop offset="100%" stop-color="#0055D4"/>
+    </linearGradient>
+    <linearGradient id="topSheen" x1="32" y1="2" x2="32" y2="32" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FFFFFF" stop-opacity="0.32"/>
+      <stop offset="100%" stop-color="#FFFFFF" stop-opacity="0"/>
+    </linearGradient>
+  </defs>
+  <rect x="2" y="2" width="60" height="60" rx="16" fill="url(#iosBlue)"/>
+  <rect x="2.75" y="2.75" width="58.5" height="58.5" rx="15.25" stroke="url(#topSheen)" stroke-width="1.5"/>
   <!-- Upper handover arc -->
-  <path class="fg" d="M9.5 14.2A7 7 0 0 1 21.8 11.4" stroke-width="2.1" stroke-linecap="round"/>
-  <path class="fg" d="M22.2 8.6V11.8H19" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"/>
+  <path d="M18.8 28.4A14 14 0 0 1 43.4 22.8" stroke="#FFFFFF" stroke-width="4.2" stroke-linecap="round"/>
+  <path d="M44.2 17.2V23.6H37.8" stroke="#FFFFFF" stroke-width="4.2" stroke-linecap="round" stroke-linejoin="round"/>
   <!-- Lower handover arc -->
-  <path class="fg" d="M22.5 17.8A7 7 0 0 1 10.2 20.6" stroke-width="2.1" stroke-linecap="round"/>
-  <path class="fg" d="M9.8 23.4V20.2H13" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"/>
-  <!-- Center active node -->
-  <circle class="dot" cx="16" cy="16" r="2.1"/>
+  <path d="M45.2 35.6A14 14 0 0 1 20.6 41.2" stroke="#FFFFFF" stroke-width="4.2" stroke-linecap="round"/>
+  <path d="M19.8 46.8V40.4H26.2" stroke="#FFFFFF" stroke-width="4.2" stroke-linecap="round" stroke-linejoin="round"/>
+  <!-- Active center node -->
+  <circle cx="32" cy="32" r="4" fill="#FFFFFF"/>
 </svg>
