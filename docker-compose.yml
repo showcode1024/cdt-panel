@@ -1,0 +1,24 @@
+services:
+  cdt-panel:
+    build: .
+    image: cdt-panel:latest
+    container_name: cdt-panel
+    restart: unless-stopped
+    ports:
+      - "${CDT_PORT:-8787}:8787"
+    environment:
+      - TZ=Asia/Shanghai
+      - CDT_DATA_DIR=/app/data
+      - CDT_LOG_LEVEL=INFO
+      - CDT_LOG_MAX_BYTES=10485760
+      - CDT_LOG_BACKUP_COUNT=5
+      # 可选：首次启动预设管理员账号密码（不填则打开网页初始化）
+      # - CDT_ADMIN_USERNAME=admin
+      # - CDT_ADMIN_PASSWORD=your-strong-password
+    volumes:
+      - ./data:/app/data
+    logging:
+      driver: "json-file"
+      options:
+        max-size: "10m"
+        max-file: "3"

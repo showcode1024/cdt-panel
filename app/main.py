@@ -1,0 +1,578 @@
+"""FastAPI web application and REST APIs for CDT Panel."""
+
+from __future__ import annotations
+
+import logging
+import sqlite3
+from contextlib import asynccontextmanager
+from pathlib import Path
+from typing import Any, Dict, List, Optional
+
+from fastapi import Depends, FastAPI, HTTPException, Query, Request, Response
+from fastapi.responses import FileResponse, JSONResponse
+from fastapi.staticfiles import StaticFiles
+from pydantic import BaseModel, Field
+
+from .aliyun_client import AliyunAccountClient
+from .config import RuntimeConfig, get_runtime_config
+from .db import Database
+from .ddns import check_cloudflare_record
+from .engine import GroupRunner
+from .logging_setup import (
+    clear_logs,
+    get_active_log_file,
+    get_log_stats,
+    setup_logging,
+    tail_log_file,
+)
+from .notifier import send_telegram_message
+from .scheduler import PanelScheduler
+from .security import SecretBox
+from .updater import PanelUpdater
+from .version import APP_NAME, __version__
+
+LOG = logging.getLogger("cdt_panel.api")
+SESSION_COOKIE = "cdt_panel_session"
+STATIC_DIR = Path(__file__).resolve().parent / "static"
+
+
+# ---------- Pydantic Schemas ----------
+
+
+class AuthPayload(BaseModel):
+    username: str = Field(min_length=1, max_length=64)
+    password: str = Field(min_length=6, max_length=128)
+
+
+class ChangePasswordPayload(BaseModel):
+    current_password: str = Field(min_length=1, max_length=128)
+    new_username: Optional[str] = Field(default=None, max_length=64)
+    new_password: str = Field(min_length=6, max_length=128)
+
+
+class ScheduleRulePayload(BaseModel):
+    name: str = ""
+    start_time: str = "00:00"
+    end_time: str = "24:00"
+    weekdays: str = "1,2,3,4,5,6,7"
+    days_of_month: str = "*"
+    priority: int = 1
+
+
+class GroupPayload(BaseModel):
+    name: str = Field(min_length=1, max_length=100)
+    enabled: bool = True
+    timezone: str = "Asia/Shanghai"
+    schedule_mode: str = "time_rules"  # time_rules | round_robin_days
+    round_robin_days: int = Field(default=1, ge=1, le=365)
+    round_robin_anchor: str = "2026-01-01"
+    check_interval_seconds: int = Field(default=60, ge=15, le=3600)
+    verify_timeout_seconds: int = Field(default=600, ge=30, le=3600)
+    poll_seconds: int = Field(default=15, ge=5, le=120)
+    default_traffic_threshold_gb: float = Field(default=188.0, ge=1.0)
+    dns_grace_seconds: int = Field(default=180, ge=0, le=3600)
+    healthcheck_port: int = Field(default=0, ge=0, le=65535)
+    healthcheck_timeout_seconds: int = Field(default=5, ge=1, le=60)
+    cloudflare_enabled: bool = False
+    cloudflare_api_token: Optional[str] = None
+    cloudflare_zone_id: str = ""
+    cloudflare_record_id: str = ""
+    cloudflare_record_name: str = ""
+    telegram_bot_token: Optional[str] = None
+    telegram_chat_id: str = ""
+    daily_summary_time: str = "23:58"
+
+
+class AccountPayload(BaseModel):
+    label: str = Field(min_length=1, max_length=80)
+    enabled: bool = True
+    priority: int = Field(default=1, ge=1, le=999)
+    access_key_id: str = Field(min_length=1, max_length=128)
+    access_key_secret: Optional[str] = None
+    region_id: str = Field(min_length=1, max_length=64)
+    instance_id: str = Field(min_length=1, max_length=128)
+    traffic_threshold_gb: Optional[float] = Field(default=None, ge=1.0)
+    schedules: List[ScheduleRulePayload] = Field(default_factory=list)
+
+
+class PinAccountPayload(BaseModel):
+    account_id: Optional[int] = None
+    run_immediately: bool = True
+
+
+class ImportEnvPayload(BaseModel):
+    group_name: str = Field(min_length=1, max_length=100)
+    env_text: str = Field(min_length=10)
+
+
+class SettingsPayload(BaseModel):
+    global_telegram_bot_token: Optional[str] = None
+    global_telegram_chat_id: Optional[str] = None
+    auto_update_enabled: Optional[bool] = None
+    auto_update_check_hours: Optional[int] = Field(default=None, ge=1, le=168)
+    update_channel: Optional[str] = None
+    github_repo: Optional[str] = None
+    event_retention_count: Optional[int] = Field(default=None, ge=100, le=20000)
+
+
+# ---------- App Factory ----------
+
+
+def create_app(
+    *,
+    runtime: Optional[RuntimeConfig] = None,
+    start_scheduler: bool = True,
+) -> FastAPI:
+    cfg = runtime or get_runtime_config()
+    setup_logging(cfg)
+    secret_box = SecretBox(cfg.secret_key_path)
+    db = Database(cfg.db_path, secret_box)
+
+    if cfg.github_repo and not db.get_setting("github_repo"):
+        db.set_setting("github_repo", cfg.github_repo)
+
+    # Seed admin from env vars if configured and no admin exists yet
+    if not db.has_admin() and cfg.admin_password_env:
+        db.set_admin_credentials(cfg.admin_username_env or "admin", cfg.admin_password_env)
+        LOG.info("已根据环境变量初始化管理员账号: %s", cfg.admin_username_env or "admin")
+
+    runner = GroupRunner(db)
+    updater = PanelUpdater(cfg.root_dir, db)
+    scheduler = PanelScheduler(db, runner, updater)
+
+    @asynccontextmanager
+    async def lifespan(_app: FastAPI):
+        if start_scheduler:
+            scheduler.start()
+        yield
+        if start_scheduler:
+            scheduler.stop()
+
+    app = FastAPI(title=APP_NAME, version=__version__, lifespan=lifespan)
+    app.state.runtime = cfg
+    app.state.db = db
+    app.state.secret_box = secret_box
+    app.state.runner = runner
+    app.state.scheduler = scheduler
+    app.state.updater = updater
+
+    def require_auth(request: Request) -> Dict[str, Any]:
+        if not db.has_admin():
+            raise HTTPException(status_code=401, detail="请先完成初始化管理员账号设置")
+        token = request.cookies.get(SESSION_COOKIE, "")
+        session = secret_box.verify_session(token)
+        if not session:
+            raise HTTPException(status_code=401, detail="未登录或会话已过期")
+        return session
+
+    # ---------- Auth Endpoints ----------
+
+    @app.get("/api/health")
+    def health() -> Dict[str, Any]:
+        return {"ok": True, "app": APP_NAME, "version": __version__}
+
+    @app.get("/api/auth/status")
+    def auth_status(request: Request) -> Dict[str, Any]:
+        needs_setup = not db.has_admin()
+        token = request.cookies.get(SESSION_COOKIE, "")
+        session = secret_box.verify_session(token) if not needs_setup else None
+        return {
+            "needs_setup": needs_setup,
+            "authenticated": session is not None,
+            "username": session.get("username") if session else None,
+            "version": __version__,
+        }
+
+    @app.post("/api/auth/setup")
+    def auth_setup(payload: AuthPayload, response: Response) -> Dict[str, Any]:
+        if db.has_admin():
+            raise HTTPException(status_code=400, detail="管理员已初始化，请直接登录")
+        db.set_admin_credentials(payload.username, payload.password)
+        token = secret_box.sign_session({"username": payload.username.strip()})
+        response.set_cookie(
+            SESSION_COOKIE,
+            token,
+            httponly=True,
+            samesite="lax",
+            max_age=86400 * 7,
+        )
+        LOG.info("已完成面板管理员初始化: %s", payload.username.strip())
+        return {"ok": True, "username": payload.username.strip()}
+
+    @app.post("/api/auth/login")
+    def auth_login(payload: AuthPayload, response: Response) -> Dict[str, Any]:
+        if not db.verify_admin(payload.username, payload.password):
+            raise HTTPException(status_code=401, detail="用户名或密码错误")
+        token = secret_box.sign_session({"username": payload.username.strip()})
+        response.set_cookie(
+            SESSION_COOKIE,
+            token,
+            httponly=True,
+            samesite="lax",
+            max_age=86400 * 7,
+        )
+        return {"ok": True, "username": payload.username.strip()}
+
+    @app.post("/api/auth/logout")
+    def auth_logout(response: Response) -> Dict[str, Any]:
+        response.delete_cookie(SESSION_COOKIE)
+        return {"ok": True}
+
+    @app.post("/api/auth/change-password")
+    def change_password(
+        payload: ChangePasswordPayload,
+        response: Response,
+        session: Dict[str, Any] = Depends(require_auth),
+    ) -> Dict[str, Any]:
+        current_user = session["username"]
+        if not db.verify_admin(current_user, payload.current_password):
+            raise HTTPException(status_code=400, detail="当前密码不正确")
+        new_user = (payload.new_username or current_user).strip() or current_user
+        db.set_admin_credentials(new_user, payload.new_password)
+        token = secret_box.sign_session({"username": new_user})
+        response.set_cookie(
+            SESSION_COOKIE,
+            token,
+            httponly=True,
+            samesite="lax",
+            max_age=86400 * 7,
+        )
+        return {"ok": True, "username": new_user}
+
+    # ---------- Dashboard Overview ----------
+
+    @app.get("/api/overview")
+    def overview(_: Dict[str, Any] = Depends(require_auth)) -> Dict[str, Any]:
+        groups = db.list_groups(include_secrets=False)
+        running_groups = runner.get_running_groups()
+        total_accounts = 0
+        running_instances = 0
+        total_traffic_gb = 0.0
+        for g in groups:
+            g["is_running_check"] = g["id"] in running_groups
+            for acc in g["accounts"]:
+                total_accounts += 1
+                if acc.get("last_status") == "Running":
+                    running_instances += 1
+                if acc.get("last_traffic_gb") is not None:
+                    total_traffic_gb += float(acc["last_traffic_gb"])
+        return {
+            "version": __version__,
+            "stats": {
+                "group_count": len(groups),
+                "enabled_group_count": sum(1 for g in groups if g["enabled"]),
+                "account_count": total_accounts,
+                "running_instances": running_instances,
+                "total_traffic_gb": round(total_traffic_gb, 2),
+            },
+            "groups": groups,
+            "recent_events": db.list_events(limit=20),
+            "log_stats": get_log_stats(),
+            "updater": updater.get_status(),
+        }
+
+    # ---------- Rotation Groups CRUD ----------
+
+    @app.get("/api/groups")
+    def list_groups(_: Dict[str, Any] = Depends(require_auth)) -> List[Dict[str, Any]]:
+        groups = db.list_groups(include_secrets=False)
+        running_groups = runner.get_running_groups()
+        for g in groups:
+            g["is_running_check"] = g["id"] in running_groups
+        return groups
+
+    @app.post("/api/groups")
+    def create_group(payload: GroupPayload, _: Dict[str, Any] = Depends(require_auth)) -> Dict[str, Any]:
+        try:
+            group = db.create_group(payload.model_dump())
+        except sqlite3.IntegrityError:
+            raise HTTPException(status_code=400, detail="已存在同名轮换组")
+        db.record_event(
+            group_id=group["id"],
+            group_name=group["name"],
+            level="INFO",
+            event_type="group_created",
+            summary=f"新建轮换组：{group['name']}",
+        )
+        return group
+
+    @app.get("/api/groups/{group_id}")
+    def get_group(group_id: int, _: Dict[str, Any] = Depends(require_auth)) -> Dict[str, Any]:
+        group = db.get_group(group_id, include_secrets=False)
+        if not group:
+            raise HTTPException(status_code=404, detail="轮换组不存在")
+        group["is_running_check"] = runner.is_group_running(group_id)
+        return group
+
+    @app.put("/api/groups/{group_id}")
+    def update_group(
+        group_id: int,
+        payload: GroupPayload,
+        _: Dict[str, Any] = Depends(require_auth),
+    ) -> Dict[str, Any]:
+        try:
+            group = db.update_group(group_id, payload.model_dump())
+        except sqlite3.IntegrityError:
+            raise HTTPException(status_code=400, detail="已存在同名轮换组")
+        if not group:
+            raise HTTPException(status_code=404, detail="轮换组不存在")
+        return group
+
+    @app.delete("/api/groups/{group_id}")
+    def delete_group(group_id: int, _: Dict[str, Any] = Depends(require_auth)) -> Dict[str, Any]:
+        if not db.delete_group(group_id):
+            raise HTTPException(status_code=404, detail="轮换组不存在")
+        return {"ok": True}
+
+    @app.post("/api/groups/{group_id}/run")
+    def run_group_now(group_id: int, _: Dict[str, Any] = Depends(require_auth)) -> Dict[str, Any]:
+        if not db.get_group(group_id):
+            raise HTTPException(status_code=404, detail="轮换组不存在")
+        started = scheduler.trigger_group_now(group_id, trigger="manual")
+        if not started:
+            return {"ok": False, "message": "该轮换组正在执行巡检中，请稍候"}
+        return {"ok": True, "message": "已触发后台立即巡检"}
+
+    @app.post("/api/groups/{group_id}/pin")
+    def pin_group_account(
+        group_id: int,
+        payload: PinAccountPayload,
+        _: Dict[str, Any] = Depends(require_auth),
+    ) -> Dict[str, Any]:
+        group = db.get_group(group_id)
+        if not group:
+            raise HTTPException(status_code=404, detail="轮换组不存在")
+        if payload.account_id is not None:
+            valid_ids = {a["id"] for a in group["accounts"]}
+            if payload.account_id not in valid_ids:
+                raise HTTPException(status_code=400, detail="指定账号不属于该轮换组")
+        updated = db.set_group_manual_active(group_id, payload.account_id)
+        if payload.run_immediately:
+            scheduler.trigger_group_now(group_id, trigger="manual")
+        return {"ok": True, "group": updated}
+
+    @app.post("/api/groups/{group_id}/auto-split")
+    def auto_split_schedules(group_id: int, _: Dict[str, Any] = Depends(require_auth)) -> Dict[str, Any]:
+        group = db.auto_split_group_schedules(group_id)
+        if not group:
+            raise HTTPException(status_code=404, detail="轮换组不存在")
+        return group
+
+    @app.post("/api/groups/{group_id}/test-cloudflare")
+    def test_group_cloudflare(group_id: int, _: Dict[str, Any] = Depends(require_auth)) -> Dict[str, Any]:
+        group = db.get_group(group_id, include_secrets=True)
+        if not group:
+            raise HTTPException(status_code=404, detail="轮换组不存在")
+        return check_cloudflare_record(
+            api_token=group["cloudflare_api_token"],
+            zone_id=group["cloudflare_zone_id"],
+            record_id=group["cloudflare_record_id"],
+            record_name=group["cloudflare_record_name"],
+        )
+
+    @app.post("/api/groups/{group_id}/test-telegram")
+    def test_group_telegram(group_id: int, _: Dict[str, Any] = Depends(require_auth)) -> Dict[str, Any]:
+        group = db.get_group(group_id, include_secrets=True)
+        if not group:
+            raise HTTPException(status_code=404, detail="轮换组不存在")
+        token = group["telegram_bot_token"] or db.get_setting("global_telegram_bot_token", "")
+        chat_id = group["telegram_chat_id"] or db.get_setting("global_telegram_chat_id", "")
+        ok = send_telegram_message(
+            token,
+            chat_id,
+            f"✅ [CDT Panel] 轮换组「{group['name']}」Telegram 通知测试成功！",
+        )
+        return {"ok": ok, "detail": "已发送测试消息" if ok else "发送失败，请检查 Bot Token 与 Chat ID"}
+
+    @app.post("/api/groups/import-env")
+    def import_legacy_env(
+        payload: ImportEnvPayload,
+        _: Dict[str, Any] = Depends(require_auth),
+    ) -> Dict[str, Any]:
+        try:
+            group = db.import_legacy_env(payload.group_name, payload.env_text)
+        except sqlite3.IntegrityError:
+            raise HTTPException(status_code=400, detail="已存在同名轮换组")
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+        db.record_event(
+            group_id=group["id"],
+            group_name=group["name"],
+            level="INFO",
+            event_type="import_env",
+            summary=f"从旧版 .env 导入轮换组：{group['name']}",
+        )
+        return group
+
+    # ---------- Accounts CRUD ----------
+
+    @app.post("/api/groups/{group_id}/accounts")
+    def create_account(
+        group_id: int,
+        payload: AccountPayload,
+        _: Dict[str, Any] = Depends(require_auth),
+    ) -> Dict[str, Any]:
+        if not db.get_group(group_id):
+            raise HTTPException(status_code=404, detail="轮换组不存在")
+        if not payload.access_key_secret:
+            raise HTTPException(status_code=400, detail="新建账号必须填写 AccessKey Secret")
+        return db.create_account(group_id, payload.model_dump())
+
+    @app.put("/api/accounts/{account_id}")
+    def update_account(
+        account_id: int,
+        payload: AccountPayload,
+        _: Dict[str, Any] = Depends(require_auth),
+    ) -> Dict[str, Any]:
+        updated = db.update_account(account_id, payload.model_dump())
+        if not updated:
+            raise HTTPException(status_code=404, detail="账号不存在")
+        return updated
+
+    @app.delete("/api/accounts/{account_id}")
+    def delete_account(account_id: int, _: Dict[str, Any] = Depends(require_auth)) -> Dict[str, Any]:
+        if not db.delete_account(account_id):
+            raise HTTPException(status_code=404, detail="账号不存在")
+        return {"ok": True}
+
+    @app.post("/api/accounts/{account_id}/test")
+    def test_account(account_id: int, _: Dict[str, Any] = Depends(require_auth)) -> Dict[str, Any]:
+        acc = db.get_account(account_id, include_secrets=True)
+        if not acc:
+            raise HTTPException(status_code=404, detail="账号不存在")
+        client = AliyunAccountClient(
+            label=acc["label"],
+            access_key_id=acc["access_key_id"],
+            access_key_secret=acc["access_key_secret"],
+            region_id=acc["region_id"],
+            instance_id=acc["instance_id"],
+        )
+        try:
+            traffic_gb = client.get_cdt_traffic_gb()
+            state = client.describe_instance()
+            db.update_account_telemetry(
+                account_id,
+                traffic_gb=traffic_gb,
+                status=state.status,
+                stopped_mode=state.stopped_mode,
+                public_ip=state.public_ip,
+                spot_strategy=state.spot_strategy,
+                error=state.error,
+            )
+            if state.error:
+                return {"ok": False, "detail": f"CDT={traffic_gb:.2f} GiB，但 ECS 查询失败: {state.error}"}
+            return {
+                "ok": True,
+                "traffic_gb": round(traffic_gb, 2),
+                "status": state.status,
+                "stopped_mode": state.stopped_mode,
+                "public_ip": state.public_ip,
+                "detail": f"连接成功：CDT {traffic_gb:.2f} GiB | ECS {state.status} ({state.public_ip or '无公网IP'})",
+            }
+        except Exception as exc:
+            return {"ok": False, "detail": f"测试失败: {exc}"}
+
+    # ---------- Logs & Events ----------
+
+    @app.get("/api/logs")
+    def get_logs(
+        level: Optional[str] = Query(default="ALL"),
+        search: Optional[str] = Query(default=""),
+        limit: int = Query(default=200, ge=1, le=1000),
+        _: Dict[str, Any] = Depends(require_auth),
+    ) -> Dict[str, Any]:
+        return {
+            "entries": tail_log_file(level=level, search=search, limit=limit),
+            "stats": get_log_stats(),
+        }
+
+    @app.delete("/api/logs")
+    def wipe_logs(_: Dict[str, Any] = Depends(require_auth)) -> Dict[str, Any]:
+        freed = clear_logs()
+        return {"ok": True, "freed_bytes": freed}
+
+    @app.get("/api/logs/download")
+    def download_log(_: Dict[str, Any] = Depends(require_auth)):
+        path = get_active_log_file()
+        if not path or not path.exists():
+            raise HTTPException(status_code=404, detail="日志文件不存在")
+        return FileResponse(path=str(path), filename="cdt_panel.log", media_type="text/plain")
+
+    @app.get("/api/events")
+    def get_events(
+        group_id: Optional[int] = Query(default=None),
+        level: Optional[str] = Query(default="ALL"),
+        limit: int = Query(default=100, ge=1, le=500),
+        _: Dict[str, Any] = Depends(require_auth),
+    ) -> List[Dict[str, Any]]:
+        return db.list_events(group_id=group_id, level=level, limit=limit)
+
+    @app.delete("/api/events")
+    def wipe_events(_: Dict[str, Any] = Depends(require_auth)) -> Dict[str, Any]:
+        removed = db.clear_events()
+        return {"ok": True, "removed": removed}
+
+    # ---------- Global Settings ----------
+
+    @app.get("/api/settings")
+    def get_settings(_: Dict[str, Any] = Depends(require_auth)) -> Dict[str, Any]:
+        return db.get_public_settings()
+
+    @app.put("/api/settings")
+    def update_settings(
+        payload: SettingsPayload,
+        _: Dict[str, Any] = Depends(require_auth),
+    ) -> Dict[str, Any]:
+        if payload.global_telegram_bot_token is not None:
+            db.set_setting("global_telegram_bot_token", payload.global_telegram_bot_token.strip())
+        if payload.global_telegram_chat_id is not None:
+            db.set_setting("global_telegram_chat_id", payload.global_telegram_chat_id.strip())
+        if payload.auto_update_enabled is not None:
+            db.set_setting("auto_update_enabled", "true" if payload.auto_update_enabled else "false")
+        if payload.auto_update_check_hours is not None:
+            db.set_setting("auto_update_check_hours", str(payload.auto_update_check_hours))
+        if payload.update_channel in {"release", "main"}:
+            db.set_setting("update_channel", payload.update_channel)
+        if payload.github_repo is not None and payload.github_repo.strip():
+            db.set_setting("github_repo", payload.github_repo.strip())
+        if payload.event_retention_count is not None:
+            db.set_setting("event_retention_count", str(payload.event_retention_count))
+        return db.get_public_settings()
+
+    @app.post("/api/settings/test-telegram")
+    def test_global_telegram(_: Dict[str, Any] = Depends(require_auth)) -> Dict[str, Any]:
+        token = db.get_setting("global_telegram_bot_token", "")
+        chat_id = db.get_setting("global_telegram_chat_id", "")
+        ok = send_telegram_message(token, chat_id, "✅ [CDT Panel] 全局 Telegram 通知测试成功！")
+        return {"ok": ok, "detail": "测试消息已发送" if ok else "发送失败，请检查全局 Bot Token 与 Chat ID"}
+
+    # ---------- Auto-Updater ----------
+
+    @app.get("/api/updater/status")
+    def updater_status(_: Dict[str, Any] = Depends(require_auth)) -> Dict[str, Any]:
+        return updater.get_status()
+
+    @app.post("/api/updater/check")
+    def updater_check(_: Dict[str, Any] = Depends(require_auth)) -> Dict[str, Any]:
+        return updater.check_for_updates()
+
+    @app.post("/api/updater/apply")
+    def updater_apply(_: Dict[str, Any] = Depends(require_auth)) -> Dict[str, Any]:
+        return updater.apply_update(restart=True)
+
+    # ---------- Static SPA ----------
+
+    if STATIC_DIR.exists():
+        app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
+
+    @app.get("/")
+    def index():
+        index_html = STATIC_DIR / "index.html"
+        if index_html.exists():
+            return FileResponse(str(index_html))
+        return JSONResponse({"app": APP_NAME, "version": __version__})
+
+    return app
+
+
+app = create_app()

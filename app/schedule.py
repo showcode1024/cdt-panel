@@ -1,0 +1,275 @@
+"""Flexible multi-account scheduling and failover decision engine.
+
+Supports:
+  1. time_rules: each account can have 1..N rules with:
+       - start_time / end_time (HH:MM, supports 24:00 and overnight wrap like 22:00-06:00)
+       - weekdays (1=Mon .. 7=Sun, e.g. '1,2,3,4,5' or '6,7' or '1,2,3,4,5,6,7')
+       - days_of_month ('*', 'odd', 'even', or ranges/lists like '1-15', '1,10,20')
+  2. round_robin_days: rotate accounts in priority order every N calendar days from an anchor date.
+  3. manual override: pin a specific account until released.
+  4. failover & circuit_breaker: if preferred account exceeds its CDT traffic threshold,
+     automatically fail over to the next enabled account (ordered by priority) under threshold;
+     if all enabled accounts exceed threshold, trigger circuit_breaker (stop all).
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from datetime import date, datetime
+from typing import Any, Dict, List, Optional, Set, Tuple
+
+
+@dataclass(frozen=True)
+class ScheduleMatch:
+    account_id: int
+    shift_key: str
+    rule_label: str
+
+
+@dataclass(frozen=True)
+class RotationDecision:
+    mode: str  # normal / failover / circuit_breaker / manual / idle
+    active_account_id: Optional[int]
+    preferred_account_id: Optional[int]
+    shift_key: str
+    reason: str
+
+
+def parse_hhmm(value: str) -> int:
+    text = (value or "").strip()
+    if text == "24:00":
+        return 24 * 60
+    parts = text.split(":")
+    if len(parts) != 2:
+        raise ValueError(f"时间格式无效: {value!r}，应为 HH:MM")
+    hour, minute = int(parts[0]), int(parts[1])
+    if hour == 24 and minute == 0:
+        return 24 * 60
+    if not (0 <= hour <= 23 and 0 <= minute <= 59):
+        raise ValueError(f"时间超出范围: {value!r}")
+    return hour * 60 + minute
+
+
+def parse_weekdays(spec: str) -> Set[int]:
+    text = (spec or "*").strip()
+    if not text or text == "*":
+        return {1, 2, 3, 4, 5, 6, 7}
+    days: Set[int] = set()
+    for part in text.split(","):
+        part = part.strip()
+        if not part:
+            continue
+        if "-" in part:
+            a, b = part.split("-", 1)
+            for d in range(int(a), int(b) + 1):
+                if 1 <= d <= 7:
+                    days.add(d)
+        else:
+            d = int(part)
+            if 1 <= d <= 7:
+                days.add(d)
+    return days or {1, 2, 3, 4, 5, 6, 7}
+
+
+def day_of_month_matches(spec: str, day: int) -> bool:
+    text = (spec or "*").strip().lower()
+    if not text or text == "*":
+        return True
+    if text == "odd":
+        return day % 2 == 1
+    if text == "even":
+        return day % 2 == 0
+    for part in text.split(","):
+        part = part.strip()
+        if not part:
+            continue
+        if "-" in part:
+            lo_s, hi_s = part.split("-", 1)
+            if int(lo_s) <= day <= int(hi_s):
+                return True
+        else:
+            if int(part) == day:
+                return True
+    return False
+
+
+def schedule_rule_matches(rule: Dict[str, Any], now: datetime) -> bool:
+    """Evaluate a single schedule rule against a timezone-aware datetime."""
+    start_m = parse_hhmm(rule.get("start_time", "00:00"))
+    end_m = parse_hhmm(rule.get("end_time", "24:00"))
+    weekdays = parse_weekdays(rule.get("weekdays", "1,2,3,4,5,6,7"))
+    dom_spec = rule.get("days_of_month", "*")
+
+    now_m = now.hour * 60 + now.minute
+    iso_weekday = now.isoweekday()  # 1=Mon..7=Sun
+
+    if start_m == end_m:
+        # Treat equal start/end (e.g. 00:00-00:00) as full 24h window.
+        return iso_weekday in weekdays and day_of_month_matches(dom_spec, now.day)
+
+    if start_m < end_m:
+        # Standard same-day window [start_m, end_m)
+        if not (start_m <= now_m < end_m):
+            return False
+        return iso_weekday in weekdays and day_of_month_matches(dom_spec, now.day)
+
+    # Overnight window (e.g. 22:00 -> 06:00):
+    # - From 22:00 to 23:59, check today's weekday/day.
+    # - From 00:00 to 05:59, check yesterday's weekday/day because shift started yesterday.
+    if now_m >= start_m:
+        return iso_weekday in weekdays and day_of_month_matches(dom_spec, now.day)
+    if now_m < end_m:
+        prev_dt = now.fromordinal(now.toordinal() - 1)
+        prev_weekday = prev_dt.isoweekday()
+        return prev_weekday in weekdays and day_of_month_matches(dom_spec, prev_dt.day)
+    return False
+
+
+def resolve_preferred_account(
+    group: Dict[str, Any],
+    enabled_accounts: List[Dict[str, Any]],
+    now: datetime,
+) -> Optional[ScheduleMatch]:
+    if not enabled_accounts:
+        return None
+
+    ordered = sorted(enabled_accounts, key=lambda a: (int(a.get("priority", 1)), int(a["id"])))
+
+    # 1. Manual pin override takes precedence
+    manual_id = group.get("manual_active_account_id")
+    if manual_id is not None:
+        for acc in ordered:
+            if acc["id"] == manual_id:
+                return ScheduleMatch(
+                    account_id=acc["id"],
+                    shift_key=f"manual-{acc['id']}",
+                    rule_label="手动指定",
+                )
+
+    mode = group.get("schedule_mode", "time_rules")
+
+    # 2. Round-robin by N calendar days
+    if mode == "round_robin_days":
+        step_days = max(1, int(group.get("round_robin_days", 1) or 1))
+        anchor_str = group.get("round_robin_anchor", "2026-01-01") or "2026-01-01"
+        try:
+            anchor = date.fromisoformat(anchor_str)
+        except ValueError:
+            anchor = date(2026, 1, 1)
+        delta_days = (now.date() - anchor).days
+        cycle_idx = delta_days // step_days
+        acc = ordered[cycle_idx % len(ordered)]
+        return ScheduleMatch(
+            account_id=acc["id"],
+            shift_key=f"rr-{cycle_idx}-acc-{acc['id']}",
+            rule_label=f"每 {step_days} 天轮换",
+        )
+
+    # 3. Flexible time_rules: check matching rules across enabled accounts
+    matched_candidates: List[Tuple[int, int, int, Dict[str, Any], Dict[str, Any]]] = []
+    for acc in ordered:
+        for rule in acc.get("schedules") or []:
+            try:
+                if schedule_rule_matches(rule, now):
+                    matched_candidates.append(
+                        (
+                            int(acc.get("priority", 1)),
+                            int(rule.get("priority", 1)),
+                            int(acc["id"]),
+                            acc,
+                            rule,
+                        )
+                    )
+                    break
+            except ValueError:
+                continue
+
+    if matched_candidates:
+        matched_candidates.sort(key=lambda x: (x[0], x[1], x[2]))
+        _, _, _, acc, rule = matched_candidates[0]
+        rule_id = rule.get("id", 0)
+        start_t = rule.get("start_time", "00:00")
+        end_t = rule.get("end_time", "24:00")
+        # For overnight rule past midnight, associate shift_key with start date so shift_key stays stable.
+        shift_date = now.date()
+        if parse_hhmm(start_t) > parse_hhmm(end_t) and (now.hour * 60 + now.minute) < parse_hhmm(end_t):
+            shift_date = date.fromordinal(now.date().toordinal() - 1)
+        return ScheduleMatch(
+            account_id=acc["id"],
+            shift_key=f"{shift_date.isoformat()}-acc{acc['id']}-r{rule_id}-{start_t}-{end_t}",
+            rule_label=rule.get("name") or f"{start_t}-{end_t}",
+        )
+
+    # 4. Fallback if no schedule rule covers the current time: pick highest priority account
+    fallback = ordered[0]
+    return ScheduleMatch(
+        account_id=fallback["id"],
+        shift_key=f"{now.date().isoformat()}-fallback-acc{fallback['id']}",
+        rule_label="默认顺位兜底",
+    )
+
+
+def account_threshold_gb(group: Dict[str, Any], account: Dict[str, Any]) -> float:
+    raw = account.get("traffic_threshold_gb")
+    if raw is not None:
+        return float(raw)
+    return float(group.get("default_traffic_threshold_gb", 188.0))
+
+
+def choose_rotation_decision(
+    group: Dict[str, Any],
+    enabled_accounts: List[Dict[str, Any]],
+    traffic_map: Dict[int, float],
+    now: datetime,
+) -> RotationDecision:
+    if not enabled_accounts:
+        return RotationDecision(
+            mode="idle",
+            active_account_id=None,
+            preferred_account_id=None,
+            shift_key=f"{now.date().isoformat()}-idle",
+            reason="轮换组内没有启用的账号",
+        )
+
+    match = resolve_preferred_account(group, enabled_accounts, now)
+    assert match is not None
+    acc_by_id = {acc["id"]: acc for acc in enabled_accounts}
+    preferred = acc_by_id[match.account_id]
+    pref_threshold = account_threshold_gb(group, preferred)
+    pref_traffic = traffic_map.get(preferred["id"], 0.0)
+
+    is_manual = group.get("manual_active_account_id") == preferred["id"]
+    if pref_traffic < pref_threshold:
+        return RotationDecision(
+            mode="manual" if is_manual else "normal",
+            active_account_id=preferred["id"],
+            preferred_account_id=preferred["id"],
+            shift_key=match.shift_key,
+            reason=f"手动指定账号 {preferred['label']} 流量未超限"
+            if is_manual
+            else f"当班账号 {preferred['label']}（{match.rule_label}）流量未超限",
+        )
+
+    # Preferred account exceeded threshold -> search remaining accounts in priority order
+    backups = sorted(
+        [a for a in enabled_accounts if a["id"] != preferred["id"]],
+        key=lambda a: (int(a.get("priority", 1)), int(a["id"])),
+    )
+    for backup in backups:
+        b_threshold = account_threshold_gb(group, backup)
+        if traffic_map.get(backup["id"], 0.0) < b_threshold:
+            return RotationDecision(
+                mode="failover",
+                active_account_id=backup["id"],
+                preferred_account_id=preferred["id"],
+                shift_key=match.shift_key,
+                reason=f"当班账号 {preferred['label']} 流量已达阈值({pref_traffic:.2f}/{pref_threshold:.0f} GiB)，故障转移至 {backup['label']}",
+            )
+
+    return RotationDecision(
+        mode="circuit_breaker",
+        active_account_id=None,
+        preferred_account_id=preferred["id"],
+        shift_key=match.shift_key,
+        reason="组内所有启用账号流量均已达到阈值，触发全组熔断",
+    )
