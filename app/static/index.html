@@ -4,8 +4,6 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>CDT Panel</title>
-  <link id="favicon" rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Ccircle cx='8' cy='8' r='5' fill='%238a8a94'/%3E%3C/svg%3E" />
-  <script>document.documentElement.dataset.theme = localStorage.getItem("cdt_theme") || "dark";</script>
   <link rel="stylesheet" href="/static/styles.css" />
 </head>
 <body>
@@ -40,17 +38,18 @@
         <div class="topbar-left">
           <span class="brand">CDT Panel</span>
           <nav class="nav" id="nav-tabs" aria-label="主导航">
-            <button class="nav-item active" data-tab="groups" aria-current="page" title="轮换组 (1)">轮换组</button>
-            <button class="nav-item" data-tab="logs" title="日志 (2)">日志</button>
-            <button class="nav-item" data-tab="settings" title="设置 (3)">设置</button>
+            <button class="nav-item active" data-tab="groups" aria-current="page">轮换组</button>
+            <button class="nav-item" data-tab="logs">日志</button>
+            <button class="nav-item" data-tab="settings">设置</button>
           </nav>
         </div>
         <div class="topbar-right">
-          <button id="nav-update-dot" class="update-indicator hidden" aria-label="前往更新">
+          <button id="nav-update-dot" class="update-indicator hidden" title="有新版本" aria-label="前往更新">
             <span class="dot dot-amber"></span>
-            <span id="nav-update-text"></span>
+            <span id="nav-update-text">新版本</span>
           </button>
-          <button id="btn-theme" class="btn btn-ghost btn-icon" title="切换主题" aria-label="切换主题"></button>
+          <span id="nav-version" class="mono muted">v1.0.0</span>
+          <button id="btn-theme" class="btn btn-ghost btn-icon" title="切换深浅色" aria-label="切换主题">◐</button>
           <button id="btn-logout" class="btn btn-ghost btn-sm">退出</button>
         </div>
       </div>
@@ -60,24 +59,21 @@
       <!-- TAB: GROUPS -->
       <section id="tab-groups" class="tab-panel" aria-label="轮换组">
         <div class="summary-bar">
-          <div class="metrics" aria-label="概览">
-            <div class="metric"><span class="metric-label">运行中</span><strong class="metric-val" id="kpi-running">—</strong></div>
-            <div class="metric"><span class="metric-label">当月流量</span><strong class="metric-val" id="kpi-traffic">—</strong></div>
+          <div class="metrics" aria-label="概览指标">
+            <div class="metric"><span class="metric-label">轮换组</span><strong class="metric-val" id="kpi-groups">0</strong></div>
+            <div class="metric"><span class="metric-label">账号</span><strong class="metric-val" id="kpi-accounts">0</strong></div>
+            <div class="metric"><span class="metric-label">运行中</span><strong class="metric-val" id="kpi-running">0</strong></div>
+            <div class="metric"><span class="metric-label">当月流量</span><strong class="metric-val" id="kpi-traffic">0.00 GiB</strong></div>
+            <div class="metric"><span class="metric-label">日志</span><strong class="metric-val" id="kpi-log-size">0 B</strong></div>
           </div>
           <div class="actions">
-            <button id="btn-refresh" class="btn btn-ghost btn-icon" data-icon="refresh" title="刷新 (R)" aria-label="刷新"></button>
+            <button id="btn-refresh" class="btn btn-ghost btn-sm" aria-label="刷新">刷新</button>
             <button id="btn-import-env" class="btn btn-ghost btn-sm">导入 .env</button>
-            <button id="btn-new-group" class="btn btn-primary btn-sm" title="新建轮换组 (N)">新建轮换组</button>
+            <button id="btn-new-group" class="btn btn-primary btn-sm">新建轮换组</button>
           </div>
         </div>
 
-        <div id="groups-container" class="groups-list" aria-busy="true">
-          <div class="group-block skeleton-block" aria-hidden="true">
-            <div class="group-head"><span class="skel" style="width:180px"></span></div>
-            <div class="skel-row"><span class="skel" style="width:90px"></span><span class="skel" style="width:110px"></span><span class="skel skel-grow"></span></div>
-            <div class="skel-row"><span class="skel" style="width:90px"></span><span class="skel" style="width:110px"></span><span class="skel skel-grow"></span></div>
-          </div>
-        </div>
+        <div id="groups-container" class="groups-list"></div>
       </section>
 
       <!-- TAB: LOGS -->
@@ -96,7 +92,7 @@
               <option value="ERROR">ERROR</option>
             </select>
             <input id="log-search-input" class="input-compact hidden" type="search" placeholder="搜索" aria-label="搜索日志" />
-            <button id="btn-refresh-logs-view" class="btn btn-ghost btn-icon" data-icon="refresh" title="刷新 (R)" aria-label="刷新"></button>
+            <button id="btn-refresh-logs-view" class="btn btn-ghost btn-sm">刷新</button>
             <a id="btn-download-log" href="/api/logs/download" class="btn btn-ghost btn-sm hidden">下载</a>
             <button id="btn-clear-logs-view" class="btn btn-ghost btn-sm text-danger">清空</button>
           </div>
@@ -114,19 +110,20 @@
       <!-- TAB: SETTINGS -->
       <section id="tab-settings" class="tab-panel hidden" aria-label="设置">
         <div class="settings-column">
+          <!-- Updater -->
           <section class="settings-section">
             <div class="settings-head">
               <h2>更新</h2>
               <div class="actions">
+                <span id="upd-mode-badge" class="mono muted"></span>
                 <button id="btn-check-update" class="btn btn-ghost btn-sm">检查更新</button>
-                <button id="btn-apply-update" class="btn btn-secondary btn-sm">立即更新</button>
+                <button id="btn-apply-update" class="btn btn-primary btn-sm">立即更新</button>
               </div>
             </div>
             <div class="kv-grid">
-              <div class="kv"><span class="muted">当前版本</span><strong class="mono" id="upd-current">—</strong></div>
+              <div class="kv"><span class="muted">当前版本</span><strong class="mono" id="upd-current">v1.0.0</strong></div>
               <div class="kv"><span class="muted">最新版本</span><strong class="mono" id="upd-latest">—</strong></div>
-              <div class="kv"><span class="muted">安装方式</span><span class="mono" id="upd-mode-badge">—</span></div>
-              <div class="kv"><span class="muted">上次检查</span><span class="mono" id="upd-checked">—</span></div>
+              <div class="kv"><span class="muted">上次检查</span><span class="mono muted" id="upd-checked">—</span></div>
             </div>
             <pre id="upd-notes-box" class="notes-pre hidden"></pre>
             <form id="updater-settings-form" class="form-grid mt-md">
@@ -145,18 +142,17 @@
                 <label for="set-update-hours">检查周期 (小时)</label>
                 <input id="set-update-hours" type="number" min="1" max="168" value="6" />
               </div>
-              <div class="field field-end">
+              <div class="field field-full row-between">
                 <label class="toggle">
                   <input id="set-auto-update" type="checkbox" />
                   <span>自动更新</span>
                 </label>
-              </div>
-              <div class="form-foot">
                 <button type="submit" class="btn btn-secondary btn-sm">保存</button>
               </div>
             </form>
           </section>
 
+          <!-- Telegram -->
           <section class="settings-section">
             <div class="settings-head">
               <h2>Telegram</h2>
@@ -175,30 +171,31 @@
                 <label for="set-event-retention">事件保留条数</label>
                 <input id="set-event-retention" type="number" min="100" max="20000" value="2000" />
               </div>
-              <div class="form-foot">
+              <div class="field field-end">
                 <button type="submit" class="btn btn-secondary btn-sm">保存</button>
               </div>
             </form>
           </section>
 
+          <!-- Security -->
           <section class="settings-section">
             <div class="settings-head">
-              <h2>管理员</h2>
+              <h2>管理员密码</h2>
             </div>
             <form id="password-form" class="form-grid">
               <div class="field">
-                <label for="pwd-new-user">用户名</label>
-                <input id="pwd-new-user" type="text" autocomplete="username" />
+                <label for="pwd-current">当前密码</label>
+                <input id="pwd-current" type="password" required />
               </div>
               <div class="field">
-                <label for="pwd-current">当前密码</label>
-                <input id="pwd-current" type="password" required autocomplete="current-password" />
+                <label for="pwd-new-user">用户名</label>
+                <input id="pwd-new-user" type="text" />
               </div>
               <div class="field">
                 <label for="pwd-new-pass">新密码</label>
-                <input id="pwd-new-pass" type="password" required minlength="6" autocomplete="new-password" />
+                <input id="pwd-new-pass" type="password" required minlength="6" />
               </div>
-              <div class="form-foot">
+              <div class="field field-end">
                 <button type="submit" class="btn btn-secondary btn-sm">更新</button>
               </div>
             </form>
@@ -214,7 +211,7 @@
     <div class="modal-sheet modal-lg">
       <div class="modal-head">
         <h3 id="modal-group-title">新建轮换组</h3>
-        <button class="btn btn-ghost btn-icon" data-close="modal-group" data-icon="x" aria-label="关闭"></button>
+        <button class="btn btn-ghost btn-icon" data-close="modal-group" aria-label="关闭">&times;</button>
       </div>
       <form id="group-form" class="modal-body stack-md">
         <input type="hidden" id="grp-id" />
@@ -333,7 +330,7 @@
     <div class="modal-sheet modal-lg">
       <div class="modal-head">
         <h3 id="modal-account-title">添加账号</h3>
-        <button class="btn btn-ghost btn-icon" data-close="modal-account" data-icon="x" aria-label="关闭"></button>
+        <button class="btn btn-ghost btn-icon" data-close="modal-account" aria-label="关闭">&times;</button>
       </div>
       <form id="account-form" class="modal-body stack-md">
         <input type="hidden" id="acc-id" />
@@ -373,12 +370,12 @@
             <label for="acc-region">地域</label>
             <input id="acc-region" type="text" required list="region-suggestions" value="cn-hongkong" />
             <datalist id="region-suggestions">
-              <option value="cn-hongkong"></option>
-              <option value="ap-southeast-1"></option>
-              <option value="ap-northeast-1"></option>
-              <option value="ap-northeast-2"></option>
-              <option value="us-west-1"></option>
-              <option value="us-east-1"></option>
+              <option value="cn-hongkong">cn-hongkong</option>
+              <option value="ap-southeast-1">ap-southeast-1</option>
+              <option value="ap-northeast-1">ap-northeast-1</option>
+              <option value="ap-northeast-2">ap-northeast-2</option>
+              <option value="us-west-1">us-west-1</option>
+              <option value="us-east-1">us-east-1</option>
             </datalist>
           </div>
           <div class="field">
@@ -390,7 +387,7 @@
         <div class="schedule-section">
           <div class="row-between">
             <span class="section-label">值班时段</span>
-            <button type="button" id="btn-add-schedule-row" class="btn btn-ghost btn-xs">添加时段</button>
+            <button type="button" id="btn-add-schedule-row" class="btn btn-ghost btn-xs">+ 添加时段</button>
           </div>
           <div id="schedule-rows" class="stack-sm mt-xs"></div>
         </div>
@@ -409,7 +406,7 @@
     <div class="modal-sheet">
       <div class="modal-head">
         <h3 id="modal-import-title">导入 .env</h3>
-        <button class="btn btn-ghost btn-icon" data-close="modal-import" data-icon="x" aria-label="关闭"></button>
+        <button class="btn btn-ghost btn-icon" data-close="modal-import" aria-label="关闭">&times;</button>
       </div>
       <form id="import-form" class="modal-body stack-md">
         <div class="field">
@@ -425,21 +422,6 @@
           <button type="submit" class="btn btn-primary btn-sm">导入</button>
         </div>
       </form>
-    </div>
-  </div>
-
-  <!-- Modal: Confirm -->
-  <div id="modal-confirm" class="modal hidden" role="alertdialog" aria-modal="true" aria-labelledby="confirm-title" aria-describedby="confirm-body">
-    <div class="modal-backdrop" id="confirm-backdrop"></div>
-    <div class="modal-sheet modal-sm">
-      <div class="modal-body stack-sm">
-        <h3 id="confirm-title" class="confirm-title"></h3>
-        <p id="confirm-body" class="confirm-body"></p>
-        <div class="modal-foot no-rule">
-          <button type="button" id="confirm-cancel" class="btn btn-ghost btn-sm">取消</button>
-          <button type="button" id="confirm-ok" class="btn btn-primary btn-sm">确定</button>
-        </div>
-      </div>
     </div>
   </div>
 
