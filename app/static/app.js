@@ -1,41 +1,57 @@
-/* CDT Panel — Minimalist Frontend Controller */
+/* CDT Panel — Tactile Minimalist Frontend Controller */
 (() => {
+  const ICONS = {
+    sun: `<svg class="ico" viewBox="0 0 24 24"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41"/></svg>`,
+    moon: `<svg class="ico" viewBox="0 0 24 24"><path d="M12 3a6 6 0 0 0 9 9 9 9 0 1 1-9-9Z"/></svg>`,
+    refresh: `<svg class="ico" viewBox="0 0 24 24"><path d="M21 12a9 9 0 0 0-9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"/><path d="M3 3v5h5"/><path d="M3 12a9 9 0 0 0 9 9 9.75 9.75 0 0 0 6.74-2.74L21 16"/><path d="M16 16h5v5"/></svg>`,
+    more: `<svg class="ico" viewBox="0 0 24 24"><circle cx="5" cy="12" r="1.2" fill="currentColor" stroke="none"/><circle cx="12" cy="12" r="1.2" fill="currentColor" stroke="none"/><circle cx="19" cy="12" r="1.2" fill="currentColor" stroke="none"/></svg>`,
+    x: `<svg class="ico" viewBox="0 0 24 24"><path d="M18 6 6 18M6 6l12 12"/></svg>`,
+  };
+
   const state = {
     overview: null,
     activeTab: "groups",
     logMode: "events",
     pollTimer: null,
+    fastPollTimer: null,
+    pendingChecks: new Set(),
   };
 
   const $ = (id) => document.getElementById(id);
+
+  // Hydrate static SVG icon buttons
+  document.querySelectorAll("[data-icon]").forEach((el) => {
+    const svg = ICONS[el.dataset.icon];
+    if (svg) el.innerHTML = svg;
+  });
 
   // ---------- Theme ----------
   function applyTheme(theme) {
     document.documentElement.dataset.theme = theme;
     localStorage.setItem("cdt_theme", theme);
+    $("btn-theme").innerHTML = theme === "light" ? ICONS.moon : ICONS.sun;
   }
   applyTheme(localStorage.getItem("cdt_theme") || "dark");
   $("btn-theme").addEventListener("click", () => {
-    const next = document.documentElement.dataset.theme === "light" ? "dark" : "light";
-    applyTheme(next);
+    applyTheme(document.documentElement.dataset.theme === "light" ? "dark" : "light");
   });
 
   // ---------- Helpers ----------
-  function toast(msg, kind = "info") {
-    const dotClass = kind === "ok" ? "dot-green" : kind === "err" ? "dot-red" : "dot-amber";
-    const el = document.createElement("div");
-    el.className = "toast";
-    el.innerHTML = `<span class="dot ${dotClass}"></span><span>${esc(msg)}</span>`;
-    $("toast-container").appendChild(el);
-    setTimeout(() => el.remove(), 3800);
-  }
-
   function esc(val) {
     return String(val ?? "")
       .replace(/&/g, "&amp;")
       .replace(/</g, "&lt;")
       .replace(/>/g, "&gt;")
       .replace(/"/g, "&quot;");
+  }
+
+  function toast(msg, kind = "info") {
+    const dotClass = kind === "ok" ? "dot-green" : kind === "err" ? "dot-red" : "dot-amber";
+    const el = document.createElement("div");
+    el.className = "toast";
+    el.innerHTML = `<span class="dot ${dotClass}"></span><span>${esc(msg)}</span>`;
+    $("toast-container").appendChild(el);
+    setTimeout(() => el.remove(), 3600);
   }
 
   function formatBytes(bytes) {
@@ -55,6 +71,80 @@
     return String(iso).replace("T", " ").slice(5, 16);
   }
 
+  function formatRelativeTime(iso) {
+    if (!iso) return "";
+    const ts = Date.parse(iso);
+    if (Number.isNaN(ts)) return formatTimeShort(iso);
+    const diffSec = Math.round((Date.now() - ts) / 1000);
+    if (diffSec < 15) return "刚刚";
+    if (diffSec < 60) return `${diffSec} 秒前`;
+    const mins = Math.floor(diffSec / 60);
+    if (mins < 60) return `${mins} 分钟前`;
+    const hrs = Math.floor(mins / 60);
+    if (hrs < 24) return `${hrs} 小时前`;
+    const days = Math.floor(hrs / 24);
+    return `${days} 天前`;
+  }
+
+  // ---------- Dynamic Favicon & Document Title ----------
+  function updatePageStatus(data) {
+    const groups = data.groups || [];
+    let level = "ok";
+    let breakerCount = 0;
+    let warnCount = 0;
+
+    for (const g of groups) {
+      if (!g.enabled) continue;
+      const mode = g.runtime_state?.mode;
+      if (mode === "circuit_breaker" || mode === "circuit_breaker_pending") {
+        level = "err";
+        breakerCount++;
+      } else if (mode === "failover" || g.accounts.some((a) => a.last_error)) {
+        if (level !== "err") level = "warn";
+        warnCount++;
+      }
+    }
+
+    const colorMap = { ok: "%2330c46c", warn: "%23e5a00d", err: "%23e5534b" };
+    const fill = groups.length ? colorMap[level] : "%238a8a98";
+    $("favicon").href = `data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Ccircle cx='8' cy='8' r='5' fill='${fill}'/%3E%3C/svg%3E`;
+
+    if (breakerCount > 0) document.title = `[熔断 ${breakerCount}] CDT Panel`;
+    else if (warnCount > 0) document.title = `[告警] CDT Panel`;
+    else document.title = "CDT Panel";
+  }
+
+  // ---------- In-Panel Confirm Dialog ----------
+  let confirmResolve = null;
+
+  function confirmDialog({ title, body, okText = "确定", danger = false }) {
+    return new Promise((resolve) => {
+      confirmResolve = resolve;
+      $("confirm-title").textContent = title;
+      $("confirm-body").textContent = body || "";
+      $("confirm-body").classList.toggle("hidden", !body);
+      const okBtn = $("confirm-ok");
+      okBtn.textContent = okText;
+      okBtn.className = `btn btn-sm ${danger ? "btn-danger" : "btn-primary"}`;
+      openModal("modal-confirm");
+      okBtn.focus();
+    });
+  }
+
+  function finishConfirm(answer) {
+    closeModal("modal-confirm");
+    if (confirmResolve) {
+      const fn = confirmResolve;
+      confirmResolve = null;
+      fn(answer);
+    }
+  }
+
+  $("confirm-ok").addEventListener("click", () => finishConfirm(true));
+  $("confirm-cancel").addEventListener("click", () => finishConfirm(false));
+  $("confirm-backdrop").addEventListener("click", () => finishConfirm(false));
+
+  // ---------- API ----------
   async function api(url, opts = {}) {
     const headers = Object.assign({ "Content-Type": "application/json" }, opts.headers || {});
     const res = await fetch(url, { ...opts, headers, credentials: "same-origin" });
@@ -80,16 +170,41 @@
   }
 
   document.addEventListener("click", (e) => {
-    const closeId = e.target.dataset?.close;
-    if (closeId) closeModal(closeId);
-    const insideMenu = e.target.closest("details.menu");
-    closeAllMenus(insideMenu);
+    const closeBtn = e.target.closest("[data-close]");
+    if (closeBtn) closeModal(closeBtn.dataset.close);
+    closeAllMenus(e.target.closest("details.menu"));
   });
 
+  // ---------- Keyboard Shortcuts ----------
   document.addEventListener("keydown", (e) => {
     if (e.key === "Escape") {
+      if (!$("modal-confirm").classList.contains("hidden")) {
+        finishConfirm(false);
+        return;
+      }
       document.querySelectorAll(".modal:not(.hidden)").forEach((m) => m.classList.add("hidden"));
       closeAllMenus(null);
+      return;
+    }
+
+    // Ignore shortcuts when typing, holding modifiers, logged out, or modal open
+    if (e.metaKey || e.ctrlKey || e.altKey) return;
+    if ($("app-shell").classList.contains("hidden")) return;
+    if (document.querySelector(".modal:not(.hidden)")) return;
+    const tag = (e.target.tagName || "").toLowerCase();
+    if (tag === "input" || tag === "textarea" || tag === "select" || e.target.isContentEditable) return;
+
+    if (e.key === "1") switchTab("groups");
+    else if (e.key === "2") switchTab("logs");
+    else if (e.key === "3") switchTab("settings");
+    else if (e.key.toLowerCase() === "n" && state.activeTab === "groups") {
+      e.preventDefault();
+      openGroupModal(null);
+    } else if (e.key.toLowerCase() === "r") {
+      e.preventDefault();
+      if (state.activeTab === "groups") loadOverview();
+      else if (state.activeTab === "logs") loadLogsView();
+      else if (state.activeTab === "settings") loadSettings();
     }
   });
 
@@ -110,7 +225,6 @@
   async function boot() {
     try {
       const auth = await api("/api/auth/status");
-      $("nav-version").textContent = `v${auth.version}`;
       if (auth.needs_setup) showAuth(true);
       else if (!auth.authenticated) showAuth(false);
       else enterApp();
@@ -182,60 +296,242 @@
   });
   $("nav-update-dot").addEventListener("click", () => switchTab("settings"));
 
-  // ---------- Groups Overview ----------
+  // ---------- Schedule Timeline & Duty Calculation ----------
+  function parseHHMM(str) {
+    const s = String(str || "").trim();
+    if (s === "24:00") return 1440;
+    const [h, m] = s.split(":").map(Number);
+    if (Number.isNaN(h) || Number.isNaN(m)) return 0;
+    return Math.max(0, Math.min(1440, h * 60 + m));
+  }
+
+  function formatHHMM(minutes) {
+    const m = ((minutes % 1440) + 1440) % 1440;
+    return `${String(Math.floor(m / 60)).padStart(2, "0")}:${String(m % 60).padStart(2, "0")}`;
+  }
+
+  function getGroupClock(tz) {
+    try {
+      const parts = new Intl.DateTimeFormat("en-CA", {
+        timeZone: tz || "Asia/Shanghai",
+        year: "numeric",
+        month: "2-digit",
+        day: "2-digit",
+        hour: "2-digit",
+        minute: "2-digit",
+        weekday: "short",
+        hour12: false,
+      }).formatToParts(new Date());
+      const get = (t) => parts.find((p) => p.type === t)?.value || "";
+      const wdMap = { Mon: 1, Tue: 2, Wed: 3, Thu: 4, Fri: 5, Sat: 6, Sun: 7 };
+      const hour = Number(get("hour")) % 24;
+      const minute = Number(get("minute"));
+      return {
+        year: Number(get("year")),
+        month: Number(get("month")),
+        day: Number(get("day")),
+        weekday: wdMap[get("weekday")] || 1,
+        minutes: hour * 60 + minute,
+      };
+    } catch {
+      const d = new Date();
+      return {
+        year: d.getFullYear(),
+        month: d.getMonth() + 1,
+        day: d.getDate(),
+        weekday: d.getDay() === 0 ? 7 : d.getDay(),
+        minutes: d.getHours() * 60 + d.getMinutes(),
+      };
+    }
+  }
+
+  function dayMatches(spec, day) {
+    const s = String(spec || "*").trim().toLowerCase();
+    if (!s || s === "*") return true;
+    if (s === "odd") return day % 2 === 1;
+    if (s === "even") return day % 2 === 0;
+    return s.split(",").some((p) => {
+      const part = p.trim();
+      if (!part) return false;
+      if (part.includes("-")) {
+        const [a, b] = part.split("-").map(Number);
+        return day >= a && day <= b;
+      }
+      return Number(part) === day;
+    });
+  }
+
+  function weekdayMatches(spec, wd) {
+    const s = String(spec || "*").trim();
+    if (!s || s === "*") return true;
+    return s.split(",").some((p) => Number(p.trim()) === wd);
+  }
+
+  function buildDaySegments(group, clock) {
+    const enabled = (group.accounts || []).filter((a) => a.enabled);
+    const segs = [];
+    enabled.forEach((acc, accIdx) => {
+      for (const rule of acc.schedules || []) {
+        if (!weekdayMatches(rule.weekdays, clock.weekday) || !dayMatches(rule.days_of_month, clock.day)) {
+          continue;
+        }
+        const s = parseHHMM(rule.start_time);
+        const e = parseHHMM(rule.end_time);
+        if (s === e) {
+          segs.push({ acc, accIdx, start: 0, end: 1440 });
+        } else if (s < e) {
+          segs.push({ acc, accIdx, start: s, end: e });
+        } else {
+          // Overnight split across [0, e) and [s, 1440)
+          segs.push({ acc, accIdx, start: 0, end: e });
+          segs.push({ acc, accIdx, start: s, end: 1440 });
+        }
+      }
+    });
+    segs.sort((a, b) => a.start - b.start || a.acc.priority - b.acc.priority);
+    return segs;
+  }
+
+  function computeDutySummary(group) {
+    const enabled = (group.accounts || []).filter((a) => a.enabled);
+    if (!enabled.length) return { dutyHtml: "", timelineHtml: "" };
+
+    const rs = group.runtime_state || {};
+    const activeId = rs.active_account_id;
+    const activeAcc = enabled.find((a) => a.id === activeId);
+    const clock = getGroupClock(group.timezone);
+
+    if (group.schedule_mode === "round_robin_days") {
+      const step = Math.max(1, Number(group.round_robin_days || 1));
+      const anchorMs = Date.parse(`${group.round_robin_anchor || "2026-01-01"}T00:00:00Z`);
+      const todayMs = Date.UTC(clock.year, clock.month - 1, clock.day);
+      const deltaDays = Number.isNaN(anchorMs) ? 0 : Math.floor((todayMs - anchorMs) / 86400000);
+      const modDay = ((deltaDays % step) + step) % step;
+      const daysLeft = step - modDay;
+      const curIdx = (((Math.floor(deltaDays / step)) % enabled.length) + enabled.length) % enabled.length;
+      const nextAcc = enabled[(curIdx + 1) % enabled.length];
+
+      const dutyParts = [];
+      if (activeAcc) dutyParts.push(`<strong>${esc(activeAcc.label)}</strong> 值班中`);
+      if (enabled.length > 1 && nextAcc && nextAcc.id !== activeId) {
+        dutyParts.push(`${daysLeft} 天后 → ${esc(nextAcc.label)}`);
+      }
+
+      const segWidth = 100 / enabled.length;
+      const nowPct = ((curIdx + (modDay + clock.minutes / 1440) / step) / enabled.length) * 100;
+      const segsHtml = enabled
+        .map((acc, idx) => {
+          const isAct = acc.id === activeId;
+          return `<div class="timeline-seg tone-${idx % 3} ${isAct ? "is-active" : ""}" style="left:${(idx * segWidth).toFixed(2)}%;width:${segWidth.toFixed(2)}%" title="${esc(acc.label)} · 每 ${step} 天轮换">${esc(acc.label)}</div>`;
+        })
+        .join("");
+
+      return {
+        dutyHtml: dutyParts.join(" · "),
+        timelineHtml: `
+          <div class="timeline-wrap">
+            <div class="timeline-track" role="img" aria-label="每 ${step} 天循环排班">
+              ${segsHtml}
+              <div class="timeline-now" style="left:${Math.min(99.5, Math.max(0.5, nowPct)).toFixed(2)}%"></div>
+            </div>
+            <div class="timeline-ticks"><span>周期开始</span><span>每 ${step} 天切换</span><span>周期结束</span></div>
+          </div>`,
+      };
+    }
+
+    // time_rules mode
+    const segs = buildDaySegments(group, clock);
+    let nextLabel = "";
+    let nextTime = "";
+    if (segs.length > 1) {
+      const upcoming = segs.find((s) => s.start > clock.minutes && s.acc.id !== activeId) || segs.find((s) => s.acc.id !== activeId);
+      if (upcoming) {
+        nextLabel = upcoming.acc.label;
+        nextTime = formatHHMM(upcoming.start);
+      }
+    }
+
+    const dutyParts = [];
+    if (activeAcc) dutyParts.push(`<strong>${esc(activeAcc.label)}</strong> 值班中`);
+    if (nextLabel && nextTime) dutyParts.push(`${nextTime} → ${esc(nextLabel)}`);
+
+    if (!segs.length) {
+      return { dutyHtml: dutyParts.join(" · "), timelineHtml: "" };
+    }
+
+    const nowPct = (clock.minutes / 1440) * 100;
+    const segsHtml = segs
+      .map((s) => {
+        const left = (s.start / 1440) * 100;
+        const width = Math.max(1, ((s.end - s.start) / 1440) * 100);
+        const isAct = s.acc.id === activeId;
+        const winText = `${formatHHMM(s.start)}–${s.end === 1440 ? "24:00" : formatHHMM(s.end)}`;
+        return `<div class="timeline-seg tone-${s.accIdx % 3} ${isAct ? "is-active" : ""}" style="left:${left.toFixed(2)}%;width:${width.toFixed(2)}%" title="${esc(s.acc.label)} ${winText}">${width >= 10 ? esc(s.acc.label) : ""}</div>`;
+      })
+      .join("");
+
+    return {
+      dutyHtml: dutyParts.join(" · "),
+      timelineHtml: `
+        <div class="timeline-wrap">
+          <div class="timeline-track" role="img" aria-label="24 小时排班时间轴">
+            ${segsHtml}
+            <div class="timeline-now" style="left:${Math.min(99.5, Math.max(0.5, nowPct)).toFixed(2)}%" title="当前时刻 ${formatHHMM(clock.minutes)}"></div>
+          </div>
+          <div class="timeline-ticks"><span>00:00</span><span>06:00</span><span>12:00</span><span>18:00</span><span>24:00</span></div>
+        </div>`,
+    };
+  }
+
+  // ---------- Overview ----------
   async function loadOverview(silent = false) {
+    const refreshBtn = $("btn-refresh");
+    if (!silent) refreshBtn.querySelector(".ico")?.classList.add("ico-spin");
     try {
       const data = await api("/api/overview");
       state.overview = data;
+      // Clear finished local pending checks
+      for (const gid of Array.from(state.pendingChecks)) {
+        const g = data.groups.find((x) => x.id === gid);
+        if (!g || !g.is_running_check) state.pendingChecks.delete(gid);
+      }
+      if (state.pendingChecks.size === 0 && state.fastPollTimer) {
+        clearInterval(state.fastPollTimer);
+        state.fastPollTimer = null;
+      }
       renderOverview(data);
+      updatePageStatus(data);
     } catch (err) {
       if (!silent) toast(err.message, "err");
+    } finally {
+      refreshBtn.querySelector(".ico")?.classList.remove("ico-spin");
     }
   }
 
-  function formatSchedule(acc, group) {
-    if (group.schedule_mode === "round_robin_days") {
-      return `每 ${group.round_robin_days} 天 · #${acc.priority}`;
-    }
-    const rules = acc.schedules || [];
-    if (!rules.length) return "备用";
-    const dayMap = { 1: "一", 2: "二", 3: "三", 4: "四", 5: "五", 6: "六", 7: "日" };
-    return rules
-      .map((r) => {
-        const w = (r.weekdays || "1,2,3,4,5,6,7").split(",").map((x) => x.trim()).filter(Boolean);
-        const wStr = w.length > 0 && w.length < 7 ? ` 周${w.map((x) => dayMap[x] || x).join("")}` : "";
-        const dom = r.days_of_month && r.days_of_month !== "*" ? ` ${r.days_of_month}` : "";
-        return `${r.start_time}–${r.end_time}${wStr}${dom}`;
-      })
-      .join(" / ");
+  function groupDotClass(group, checking) {
+    const mode = group.runtime_state?.mode;
+    let base = "dot-green";
+    if (!group.enabled) base = "dot-muted";
+    else if (mode === "circuit_breaker" || mode === "circuit_breaker_pending") base = "dot-red";
+    else if (mode === "failover" || mode === "manual") base = "dot-amber";
+    return checking ? `${base} dot-pulse` : base;
   }
 
-  function groupDotClass(group) {
+  function groupAlertTag(group, checking) {
     const mode = group.runtime_state?.mode;
-    if (!group.enabled) return "dot-muted";
-    if (mode === "circuit_breaker" || mode === "circuit_breaker_pending") return "dot-red";
-    if (mode === "failover" || mode === "manual") return "dot-amber";
-    return "dot-green";
-  }
-
-  function groupAlertTag(group) {
-    const mode = group.runtime_state?.mode;
-    if (group.is_running_check) return `<span class="group-state-tag">巡检中</span>`;
+    if (checking) return `<span class="group-state-tag">巡检中</span>`;
     if (mode === "failover") return `<span class="group-state-tag">故障转移</span>`;
     if (mode === "circuit_breaker" || mode === "circuit_breaker_pending") {
       return `<span class="group-state-tag danger">已熔断</span>`;
     }
-    if (!group.enabled) return `<span class="group-sub">已暂停</span>`;
+    if (!group.enabled) return `<span class="group-meta">已暂停</span>`;
     return "";
   }
 
   function renderOverview(data) {
     const s = data.stats;
-    $("kpi-groups").textContent = s.group_count;
-    $("kpi-accounts").textContent = s.account_count;
-    $("kpi-running").textContent = s.running_instances;
+    $("kpi-running").textContent = `${s.running_instances} / ${s.account_count}`;
     $("kpi-traffic").textContent = `${Number(s.total_traffic_gb || 0).toFixed(2)} GiB`;
-    $("kpi-log-size").textContent = formatBytes(data.log_stats?.total_bytes || 0);
 
     const maxLog = (data.log_stats?.max_bytes_per_file || 0) * ((data.log_stats?.backup_count || 0) + 1);
     $("log-disk-badge").textContent = `${formatBytes(data.log_stats?.total_bytes || 0)} / ${formatBytes(maxLog)}`;
@@ -245,6 +541,7 @@
     if (upd.has_update) $("nav-update-text").textContent = upd.latest_version;
 
     const container = $("groups-container");
+    container.removeAttribute("aria-busy");
     if (!data.groups.length) {
       container.innerHTML = `<div class="empty-block">暂无轮换组</div>`;
       return;
@@ -253,11 +550,18 @@
     container.innerHTML = data.groups
       .map((g) => {
         const rs = g.runtime_state || {};
+        const checking = Boolean(g.is_running_check || state.pendingChecks.has(g.id));
+        const activeId = rs.active_account_id;
         const pinned = g.accounts.find((a) => a.id === g.manual_active_account_id);
+        const { dutyHtml, timelineHtml } = computeDutySummary(g);
+
         const metaParts = [];
-        if (g.cloudflare_enabled && g.cloudflare_record_name) metaParts.push(g.cloudflare_record_name);
-        if (rs.active_ip) metaParts.push(rs.active_ip);
-        if (rs.last_run_at) metaParts.push(formatTimeShort(rs.last_run_at));
+        if (g.cloudflare_enabled && g.cloudflare_record_name) {
+          metaParts.push(`<span class="mono">${esc(g.cloudflare_record_name)}</span>`);
+        }
+        if (rs.last_run_at) {
+          metaParts.push(`<span title="上次巡检 ${esc(rs.last_run_at)}">${esc(formatRelativeTime(rs.last_run_at))}</span>`);
+        }
 
         const rowsHtml = g.accounts.length
           ? `<div class="account-rows">${g.accounts
@@ -266,46 +570,51 @@
                 const used = a.last_traffic_gb ?? 0;
                 const pct = th > 0 ? Math.min(100, (used / th) * 100) : 0;
                 const barCls = pct >= 95 ? "danger" : pct >= 75 ? "warn" : "ok";
+                const isRunning = a.last_status === "Running";
+                const isDuty = activeId === a.id;
+
                 let dotCls = "dot-muted";
-                let statusText = a.last_status || "—";
+                let statusHint = "节省停机";
                 if (a.last_error) {
                   dotCls = "dot-red";
-                  statusText = "异常";
-                } else if (a.last_status === "Running") {
+                  statusHint = `异常: ${a.last_error}`;
+                } else if (isRunning) {
                   dotCls = "dot-green";
-                  statusText = "运行中";
-                } else if (a.last_status === "Stopped" && a.last_stopped_mode === "StopCharging") {
-                  dotCls = "dot-muted";
-                  statusText = "节省停机";
+                  statusHint = "运行中";
+                } else if (!a.last_status) {
+                  statusHint = "未检测";
                 }
 
+                const instTitle = `${a.instance_id} · ${a.region_id}`;
                 return `
                 <div class="account-row ${!a.enabled ? "is-disabled" : ""}" data-testid="account-row-${a.id}">
-                  <div class="acc-primary">
-                    <span class="dot ${dotCls}" title="${esc(statusText)}"></span>
-                    <span class="acc-label">${esc(a.label)}</span>
-                    <span class="acc-prio">#${a.priority}</span>
+                  <div class="acc-primary" title="${esc(instTitle)}">
+                    <span class="dot ${dotCls}" title="${esc(statusHint)}"></span>
+                    <div class="acc-name-wrap">
+                      <span class="acc-label">${esc(a.label)}</span>
+                      <span class="acc-prio">#${a.priority}</span>
+                      ${a.last_error ? `<span class="acc-error-tag" title="${esc(a.last_error)}">异常</span>` : ""}
+                    </div>
                   </div>
-                  <div class="acc-cell">
-                    <span class="acc-cell-main mono">${esc(a.instance_id)}</span>
-                    <span class="acc-cell-sub mono">${esc(a.region_id)}</span>
+                  <div class="acc-ip ${isRunning ? "" : "is-stale"}" title="${isRunning ? "当前公网 IP" : "上次停机前 IP"}">
+                    ${esc(a.last_public_ip || "—")}
                   </div>
-                  <div class="acc-cell">
-                    <span class="acc-cell-main mono">${esc(a.last_public_ip || "—")}</span>
-                    <span class="acc-cell-sub">${esc(statusText)}</span>
-                  </div>
-                  <div class="acc-cell">
+                  <div class="acc-traffic">
                     <div class="traffic-line">
                       <span>${a.last_traffic_gb != null ? Number(a.last_traffic_gb).toFixed(1) : "—"} / ${th} GiB</span>
+                      <span class="traffic-pct">${a.last_traffic_gb != null ? `${Math.round(pct)}%` : ""}</span>
                     </div>
                     <div class="traffic-bar"><div class="traffic-fill ${barCls}" style="width:${pct}%"></div></div>
-                    <span class="acc-cell-sub mono">${esc(formatSchedule(a, g))}</span>
                   </div>
                   <div class="row-actions">
-                    <button class="btn btn-ghost btn-xs" data-act="pin" data-gid="${g.id}" data-aid="${a.id}">切换</button>
+                    ${
+                      isDuty
+                        ? `<span class="duty-pill">值班中</span>`
+                        : `<button class="btn btn-ghost btn-xs" data-act="pin" data-gid="${g.id}" data-aid="${a.id}">设为值班</button>`
+                    }
                     <button class="btn btn-ghost btn-xs" data-act="edit-acc" data-gid="${g.id}" data-aid="${a.id}">编辑</button>
                     <details class="menu">
-                      <summary class="btn btn-ghost btn-icon" aria-label="更多操作">···</summary>
+                      <summary class="btn btn-ghost btn-icon" aria-label="更多操作">${ICONS.more}</summary>
                       <div class="menu-list">
                         <button class="menu-item" data-act="test-acc" data-aid="${a.id}">测试连接</button>
                         <div class="menu-sep"></div>
@@ -322,16 +631,17 @@
         <article class="group-block" data-testid="group-${g.id}">
           <header class="group-head">
             <div class="group-identity">
-              <span class="dot ${groupDotClass(g)}"></span>
+              <span class="dot ${groupDotClass(g, checking)}"></span>
               <h2 class="group-name">${esc(g.name)}</h2>
-              ${groupAlertTag(g)}
-              ${metaParts.length ? `<span class="group-sub">${esc(metaParts.join(" · "))}</span>` : ""}
+              ${groupAlertTag(g, checking)}
+              ${dutyHtml ? `<span class="group-duty">${dutyHtml}</span>` : ""}
+              ${metaParts.length ? `<span class="group-meta">${metaParts.join(" · ")}</span>` : ""}
             </div>
             <div class="actions">
-              <button class="btn btn-ghost btn-sm" data-act="run-group" data-gid="${g.id}">巡检</button>
-              <button class="btn btn-secondary btn-sm" data-act="add-acc" data-gid="${g.id}">+ 账号</button>
+              <button class="btn btn-ghost btn-sm" data-act="run-group" data-gid="${g.id}" ${checking ? "disabled" : ""}>${checking ? "巡检中…" : "巡检"}</button>
+              <button class="btn btn-secondary btn-sm" data-act="add-acc" data-gid="${g.id}">添加账号</button>
               <details class="menu">
-                <summary class="btn btn-ghost btn-icon" aria-label="轮换组操作">···</summary>
+                <summary class="btn btn-ghost btn-icon" aria-label="轮换组操作">${ICONS.more}</summary>
                 <div class="menu-list">
                   <button class="menu-item" data-act="edit-group" data-gid="${g.id}">编辑轮换组</button>
                   <button class="menu-item" data-act="auto-split" data-gid="${g.id}">均分 24 小时</button>
@@ -343,10 +653,11 @@
               </details>
             </div>
           </header>
+          ${timelineHtml}
           ${
             pinned
               ? `<div class="pin-bar">
-                  <span>已锁定：<strong>${esc(pinned.label)}</strong></span>
+                  <span>已手动锁定：<strong>${esc(pinned.label)}</strong></span>
                   <button class="btn btn-ghost btn-xs" data-act="unpin" data-gid="${g.id}">恢复自动</button>
                 </div>`
               : ""
@@ -357,6 +668,14 @@
       .join("");
   }
 
+  function startFastPoll(gid) {
+    state.pendingChecks.add(gid);
+    if (state.overview) renderOverview(state.overview);
+    if (!state.fastPollTimer) {
+      state.fastPollTimer = setInterval(() => loadOverview(true), 1500);
+    }
+  }
+
   $("groups-container").addEventListener("click", async (e) => {
     const btn = e.target.closest("button[data-act]");
     if (!btn) return;
@@ -364,51 +683,74 @@
     const act = btn.dataset.act;
     const gid = Number(btn.dataset.gid);
     const aid = Number(btn.dataset.aid);
+    const group = state.overview?.groups.find((x) => x.id === gid);
+    const account = group?.accounts.find((x) => x.id === aid);
 
     try {
       if (act === "run-group") {
+        startFastPoll(gid);
         const res = await api(`/api/groups/${gid}/run`, { method: "POST" });
-        toast(res.message || "已触发巡检", res.ok ? "ok" : "info");
-        setTimeout(() => loadOverview(true), 1200);
+        toast(res.message || "已开始巡检", res.ok ? "ok" : "info");
       } else if (act === "add-acc") {
         openAccountModal(gid, null);
       } else if (act === "edit-acc") {
-        const g = state.overview.groups.find((x) => x.id === gid);
-        const a = g?.accounts.find((x) => x.id === aid);
-        if (a) openAccountModal(gid, a);
+        if (account) openAccountModal(gid, account);
       } else if (act === "del-acc") {
-        if (!confirm("删除该账号？")) return;
+        const ok = await confirmDialog({
+          title: "删除账号",
+          body: "删除后将不再参与该轮换组调度，已保存的密钥会被移除。",
+          okText: "删除",
+          danger: true,
+        });
+        if (!ok) return;
         await api(`/api/accounts/${aid}`, { method: "DELETE" });
         toast("已删除", "ok");
         loadOverview();
       } else if (act === "test-acc") {
-        toast("正在测试连接...", "info");
+        toast("正在测试连接…", "info");
         const res = await api(`/api/accounts/${aid}/test`, { method: "POST" });
         toast(res.detail, res.ok ? "ok" : "err");
         loadOverview(true);
       } else if (act === "pin") {
+        const ok = await confirmDialog({
+          title: `将 ${account?.label || "该账号"} 设为值班？`,
+          body: "会立即启动该实例、同步 DNS 记录，并在缓冲期后停机当前运行的旧实例。",
+          okText: "设为值班",
+        });
+        if (!ok) return;
         await api(`/api/groups/${gid}/pin`, {
           method: "POST",
           body: JSON.stringify({ account_id: aid, run_immediately: true }),
         });
         toast("已切换并锁定", "ok");
-        loadOverview();
+        startFastPoll(gid);
       } else if (act === "unpin") {
         await api(`/api/groups/${gid}/pin`, {
           method: "POST",
           body: JSON.stringify({ account_id: null, run_immediately: true }),
         });
         toast("已恢复自动轮换", "ok");
-        loadOverview();
+        startFastPoll(gid);
       } else if (act === "auto-split") {
+        const ok = await confirmDialog({
+          title: "均分 24 小时时段？",
+          body: "将覆盖组内所有启用账号的现有时间规则，按优先级均匀拆分全天 24 小时。",
+          okText: "均分",
+        });
+        if (!ok) return;
         await api(`/api/groups/${gid}/auto-split`, { method: "POST" });
-        toast("已均分 24 小时时段", "ok");
+        toast("已均分 24 小时", "ok");
         loadOverview();
       } else if (act === "edit-group") {
-        const g = state.overview.groups.find((x) => x.id === gid);
-        if (g) openGroupModal(g);
+        if (group) openGroupModal(group);
       } else if (act === "del-group") {
-        if (!confirm("删除该轮换组及下属账号？")) return;
+        const ok = await confirmDialog({
+          title: `删除「${group?.name || "轮换组"}」？`,
+          body: "组内所有账号及排班配置会一并删除，此操作不可撤销。",
+          okText: "删除",
+          danger: true,
+        });
+        if (!ok) return;
         await api(`/api/groups/${gid}`, { method: "DELETE" });
         toast("已删除", "ok");
         loadOverview();
@@ -524,7 +866,7 @@
         <div class="field"><label>开始</label><input type="text" class="sc-start mono" value="${esc(rule.start_time || "00:00")}" /></div>
         <div class="field"><label>结束</label><input type="text" class="sc-end mono" value="${esc(rule.end_time || "12:00")}" /></div>
         <div class="field"><label>日期</label><input type="text" class="sc-dom mono" value="${esc(rule.days_of_month || "*")}" /></div>
-        <button type="button" class="btn btn-ghost btn-icon sc-remove" aria-label="删除时段">&times;</button>
+        <button type="button" class="btn btn-ghost btn-icon sc-remove" aria-label="删除时段">${ICONS.x}</button>
       </div>
       <div class="weekday-strip">
         ${days.map(([v, t]) => `<label class="day-btn"><input type="checkbox" class="sc-wd" value="${v}" ${selected.has(v) ? "checked" : ""}/><span>周${t}</span></label>`).join("")}
@@ -663,7 +1005,7 @@
                 <span class="dot ${dot}"></span>
                 <span class="event-summary">${esc(ev.summary)}</span>
                 <span class="event-group">${esc(ev.group_name || "")}</span>
-                <span class="event-time">${esc(formatTimeShort(ev.created_at))}</span>
+                <span class="event-time" title="${esc(ev.created_at)}">${esc(formatRelativeTime(ev.created_at))}</span>
               </div>
               ${ev.detail ? `<div class="event-detail">${esc(ev.detail)}</div>` : ""}
             </div>`;
@@ -687,11 +1029,13 @@
 
   $("btn-clear-logs-view").addEventListener("click", async () => {
     if (state.logMode === "events") {
-      if (!confirm("清空事件记录？")) return;
+      const ok = await confirmDialog({ title: "清空事件记录？", body: "所有历史调度事件将被清除。", okText: "清空", danger: true });
+      if (!ok) return;
       await api("/api/events", { method: "DELETE" });
       toast("已清空", "ok");
     } else {
-      if (!confirm("清空磁盘日志？")) return;
+      const ok = await confirmDialog({ title: "清空运行日志？", body: "当前日志文件与历史滚动备份都会被清空。", okText: "清空", danger: true });
+      if (!ok) return;
       const res = await api("/api/logs", { method: "DELETE" });
       toast(`已释放 ${formatBytes(res.freed_bytes)}`, "ok");
     }
@@ -721,10 +1065,10 @@
   }
 
   function renderUpdater(upd) {
-    $("upd-mode-badge").textContent = upd.install_mode || "";
+    $("upd-mode-badge").textContent = upd.install_mode || "—";
     $("upd-current").textContent = `v${upd.current_version}`;
     $("upd-latest").textContent = upd.latest_version || "—";
-    $("upd-checked").textContent = formatTimeShort(upd.checked_at) || "—";
+    $("upd-checked").textContent = formatRelativeTime(upd.checked_at) || "—";
     const box = $("upd-notes-box");
     if (upd.release_notes || upd.last_error) {
       box.classList.remove("hidden");
@@ -751,7 +1095,12 @@
   });
 
   $("btn-apply-update").addEventListener("click", async () => {
-    if (!confirm("拉取最新版本并重启？")) return;
+    const ok = await confirmDialog({
+      title: "立即更新 CDT Panel？",
+      body: "将从 GitHub 拉取最新版本并自动重启服务，期间面板会短暂断开数秒。",
+      okText: "更新并重启",
+    });
+    if (!ok) return;
     const btn = $("btn-apply-update");
     btn.disabled = true;
     try {

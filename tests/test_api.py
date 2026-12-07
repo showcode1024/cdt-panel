@@ -7,6 +7,7 @@ from fastapi.testclient import TestClient
 from app.config import RuntimeConfig
 from app.main import create_app
 from app.updater import _is_newer_version
+from app.version import __version__
 
 
 def _make_client(tmp_path: Path) -> TestClient:
@@ -112,7 +113,7 @@ def test_auth_groups_accounts_import_and_logs(tmp_path: Path):
     assert "entries" in logs and "stats" in logs
 
     upd = client.get("/api/updater/status").json()
-    assert upd["current_version"] == "1.0.0"
+    assert upd["current_version"] == __version__
 
     assert _is_newer_version("1.0.0", "v1.0.1") is True
     assert _is_newer_version("1.0.0", "v1.0.0") is False
