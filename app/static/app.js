@@ -2,6 +2,7 @@
 (() => {
   const state = {
     overview: null,
+    templates: [],
     activeTab: "groups",
     logMode: "events",
     pollTimer: null,
@@ -180,7 +181,6 @@
     const btn = e.target.closest(".nav-item");
     if (btn) switchTab(btn.dataset.tab);
   });
-  $("nav-update-dot").addEventListener("click", () => switchTab("settings"));
 
   // ---------- Groups Overview ----------
   async function loadOverview(silent = false) {
@@ -239,10 +239,6 @@
 
     const maxLog = (data.log_stats?.max_bytes_per_file || 0) * ((data.log_stats?.backup_count || 0) + 1);
     $("log-disk-badge").textContent = `${formatBytes(data.log_stats?.total_bytes || 0)} / ${formatBytes(maxLog)}`;
-
-    const upd = data.updater || {};
-    $("nav-update-dot").classList.toggle("hidden", !upd.has_update);
-    if (upd.has_update) $("nav-update-text").textContent = upd.latest_version;
 
     const container = $("groups-container");
     if (!data.groups.length) {
@@ -698,10 +694,14 @@
     loadLogsView();
   });
 
-  // ---------- Settings ----------
+  // ---------- Settings, Templates & One-Line Updater ----------
   async function loadSettings() {
     try {
-      const [settings, upd] = await Promise.all([api("/api/settings"), api("/api/updater/status")]);
+      const [settings, upd, templates] = await Promise.all([
+        api("/api/settings"),
+        api("/api/updater/status"),
+        api("/api/templates"),
+      ]);
       $("set-tg-token").value = "";
       $("set-tg-token-hint").textContent = settings.has_global_telegram_bot_token
         ? settings.global_telegram_bot_token_masked
@@ -710,27 +710,125 @@
       $("set-event-retention").value = settings.event_retention_count || 2000;
       $("pwd-new-user").value = settings.admin_username || "admin";
 
-      $("set-github-repo").value = settings.github_repo || "showcode1024/cdt-panel";
-      $("set-update-channel").value = settings.update_channel || "release";
-      $("set-update-hours").value = settings.auto_update_check_hours || 6;
-      $("set-auto-update").checked = !!settings.auto_update_enabled;
+      state.templates = templates || [];
+      renderTemplateSelector();
       renderUpdater(upd);
     } catch (err) {
       toast(err.message, "err");
     }
   }
 
-  function renderUpdater(upd) {
-    $("upd-mode-badge").textContent = upd.install_mode || "";
-    $("upd-current").textContent = `v${upd.current_version}`;
-    $("upd-latest").textContent = upd.latest_version || "—";
-    $("upd-checked").textContent = formatTimeShort(upd.checked_at) || "—";
-    const box = $("upd-notes-box");
-    if (upd.release_notes || upd.last_error) {
+  function renderTemplateSelector(keepKey) {
+    const sel = $("tpl-select");
+    const current = keepKey || sel.value || state.templates[0]?.key || "";
+    sel.innerHTML = state.templates
+      .map(
+        (t) =>
+          `<option value="${esc(t.key)}" ${t.key === current ? "selected" : ""}>${esc(t.label)}${
+            t.customized ? " · 已自定义" : ""
+          }</option>`
+      )
+      .join("");
+    showSelectedTemplate();
+  }
+
+  function showSelectedTemplate() {
+    const key = $("tpl-select").value;
+    const item = state.templates.find((t) => t.key === key);
+    if (!item) return;
+    $("tpl-content").value = item.content || "";
+    $("tpl-preview-box").classList.add("hidden");
+    $("tpl-vars").innerHTML = (item.variables || [])
+      .map((v) => `<button type="button" class="var-chip" data-var="{${esc(v)}}">{${esc(v)}}</button>`)
+      .join("");
+  }
+
+  $("tpl-select").addEventListener("change", showSelectedTemplate);
+
+  $("tpl-vars").addEventListener("click", (e) => {
+    const chip = e.target.closest(".var-chip");
+    if (!chip) return;
+    const ta = $("tpl-content");
+    const token = chip.dataset.var;
+    const start = ta.selectionStart ?? ta.value.length;
+    const end = ta.selectionEnd ?? ta.value.length;
+    ta.value = ta.value.slice(0, start) + token + ta.value.slice(end);
+    ta.focus();
+    ta.selectionStart = ta.selectionEnd = start + token.length;
+  });
+
+  $("tpl-form").addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const key = $("tpl-select").value;
+    if (!key) return;
+    try {
+      state.templates = await api("/api/templates", {
+        method: "PUT",
+        body: JSON.stringify({ templates: { [key]: $("tpl-content").value } }),
+      });
+      renderTemplateSelector(key);
+      toast("模板已保存", "ok");
+    } catch (err) {
+      toast(err.message, "err");
+    }
+  });
+
+  $("btn-tpl-reset").addEventListener("click", async () => {
+    const key = $("tpl-select").value;
+    if (!key) return;
+    try {
+      state.templates = await api("/api/templates/reset", {
+        method: "POST",
+        body: JSON.stringify({ key }),
+      });
+      renderTemplateSelector(key);
+      toast("已恢复默认模板", "ok");
+    } catch (err) {
+      toast(err.message, "err");
+    }
+  });
+
+  $("btn-tpl-preview").addEventListener("click", async () => {
+    try {
+      const res = await api("/api/templates/preview", {
+        method: "POST",
+        body: JSON.stringify({ content: $("tpl-content").value, send: false }),
+      });
+      const box = $("tpl-preview-box");
+      box.textContent = res.rendered || "";
       box.classList.remove("hidden");
-      box.textContent = upd.last_error || upd.release_notes;
+    } catch (err) {
+      toast(err.message, "err");
+    }
+  });
+
+  $("btn-tpl-send").addEventListener("click", async () => {
+    try {
+      const res = await api("/api/templates/preview", {
+        method: "POST",
+        body: JSON.stringify({ content: $("tpl-content").value, send: true }),
+      });
+      toast(res.detail || (res.ok ? "已发送" : "发送失败"), res.ok ? "ok" : "err");
+    } catch (err) {
+      toast(err.message, "err");
+    }
+  });
+
+  function renderUpdater(upd) {
+    $("upd-current").textContent = `v${upd.current_version}`;
+    const st = $("upd-status-text");
+    if (upd.last_error) {
+      st.textContent = `检查失败`;
+      st.title = upd.last_error;
+    } else if (upd.has_update && upd.latest_version) {
+      st.textContent = `→ ${upd.latest_version}`;
+      st.title = upd.release_notes || "";
+    } else if (upd.checked_at) {
+      st.textContent = "已是最新";
+      st.title = "";
     } else {
-      box.classList.add("hidden");
+      st.textContent = "";
+      st.title = "";
     }
   }
 
@@ -741,8 +839,8 @@
       const upd = await api("/api/updater/check", { method: "POST" });
       renderUpdater(upd);
       if (upd.last_error) toast(upd.last_error, "err");
-      else if (upd.has_update) toast(`发现 ${upd.latest_version}`, "ok");
-      else toast("已是最新", "ok");
+      else if (upd.has_update) toast(`发现新版本 ${upd.latest_version}`, "ok");
+      else toast("当前已是最新", "ok");
     } catch (err) {
       toast(err.message, "err");
     } finally {
@@ -762,25 +860,6 @@
       toast(err.message, "err");
     } finally {
       btn.disabled = false;
-    }
-  });
-
-  $("updater-settings-form").addEventListener("submit", async (e) => {
-    e.preventDefault();
-    try {
-      await api("/api/settings", {
-        method: "PUT",
-        body: JSON.stringify({
-          github_repo: $("set-github-repo").value.trim(),
-          update_channel: $("set-update-channel").value,
-          auto_update_check_hours: Number($("set-update-hours").value) || 6,
-          auto_update_enabled: $("set-auto-update").checked,
-        }),
-      });
-      toast("已保存", "ok");
-      loadSettings();
-    } catch (err) {
-      toast(err.message, "err");
     }
   });
 

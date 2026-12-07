@@ -15,6 +15,7 @@ from .db import Database
 from .ddns import DdnsResult, sync_cloudflare_a_record
 from .notifier import send_telegram_message
 from .schedule import account_threshold_gb, choose_rotation_decision
+from .templates import render_notification
 
 LOG = logging.getLogger("cdt_panel.engine")
 
@@ -424,10 +425,20 @@ class GroupRunner:
                 else "本轮无运行中的旧实例，无需缓冲。"
             )
 
-            # Notifications & structured event log
+            # Notifications & structured event log (rendered via editable Telegram templates)
+            tpl_vars = {
+                "group": group["name"],
+                "shift": decision.shift_key,
+                "active": active_label,
+                "reason": decision.reason,
+                "handover_note": handover_note,
+                "ddns": self._format_ddns(ddns_result),
+                "context": context,
+                "time": now.strftime("%Y-%m-%d %H:%M:%S"),
+            }
             if decision.mode == "circuit_breaker":
                 if converged and state.get("mode") != "circuit_breaker":
-                    msg = f"🚨 [{group['name']}] 全局熔断\n所有账号 CDT 流量均达阈值，已确认全员 Stopped / StopCharging。\n{context}"
+                    msg = render_notification(self.db, "circuit_breaker", **tpl_vars)
                     self._notify(group, msg)
                     self.db.record_event(
                         group_id=group_id,
@@ -450,15 +461,7 @@ class GroupRunner:
                     )
             elif scheduled_handover:
                 if converged and ddns_result.ok:
-                    msg = "\n".join(
-                        [
-                            f"✅ [{group['name']}] 换班完成",
-                            f"班次：{decision.shift_key} | 活动账号：{active_label}",
-                            handover_note,
-                            self._format_ddns(ddns_result),
-                            context,
-                        ]
-                    )
+                    msg = render_notification(self.db, "handover", **tpl_vars)
                     self._notify(group, msg)
                     self.db.record_event(
                         group_id=group_id,
@@ -469,14 +472,7 @@ class GroupRunner:
                         detail=f"{self._format_ddns(ddns_result)}\n{context}",
                     )
                 elif state.get("shift_exception_sent_for") != decision.shift_key:
-                    msg = "\n".join(
-                        [
-                            f"⚠️ [{group['name']}] 换班异常",
-                            f"班次 {decision.shift_key} 未在超时窗口内完成或 DDNS 失败。",
-                            self._format_ddns(ddns_result),
-                            context,
-                        ]
-                    )
+                    msg = render_notification(self.db, "handover_failed", **tpl_vars)
                     self._notify(group, msg)
                     self.db.record_event(
                         group_id=group_id,
@@ -488,14 +484,7 @@ class GroupRunner:
                     )
             elif recovery_detected:
                 if converged and ddns_result.ok:
-                    msg = "\n".join(
-                        [
-                            f"🟢 [{group['name']}] 抢占恢复",
-                            f"检测到活动实例 {active_label} 异常离线，已重新拉起并确认运行。",
-                            self._format_ddns(ddns_result),
-                            context,
-                        ]
-                    )
+                    msg = render_notification(self.db, "recovery", **tpl_vars)
                     self._notify(group, msg)
                     self.db.record_event(
                         group_id=group_id,
@@ -506,14 +495,7 @@ class GroupRunner:
                         detail=f"{self._format_ddns(ddns_result)}\n{context}",
                     )
                 else:
-                    msg = "\n".join(
-                        [
-                            f"⚠️ [{group['name']}] 抢占恢复异常",
-                            f"活动实例 {active_label} 疑似被回收，但拉起或 DDNS 未完成。",
-                            self._format_ddns(ddns_result),
-                            context,
-                        ]
-                    )
+                    msg = render_notification(self.db, "recovery_failed", **tpl_vars)
                     self._notify(group, msg)
                     self.db.record_event(
                         group_id=group_id,
@@ -525,16 +507,9 @@ class GroupRunner:
                     )
             elif previous_active is not None and previous_active != decision.active_account_id:
                 label_event = "手动切换" if decision.mode == "manual" else "临时换班/故障转移"
+                tpl_key = "manual_switch" if decision.mode == "manual" else "failover"
                 if converged and ddns_result.ok:
-                    msg = "\n".join(
-                        [
-                            f"⚠️ [{group['name']}] {label_event}",
-                            decision.reason,
-                            handover_note,
-                            self._format_ddns(ddns_result),
-                            context,
-                        ]
-                    )
+                    msg = render_notification(self.db, tpl_key, **tpl_vars)
                     self._notify(group, msg)
                     self.db.record_event(
                         group_id=group_id,
@@ -563,7 +538,7 @@ class GroupRunner:
                         detail=f"{self._format_ddns(ddns_result)}\n{context}",
                     )
             elif ddns_needed and not ddns_result.ok:
-                msg = f"⚠️ [{group['name']}] DDNS 同步失败\n{self._format_ddns(ddns_result)}\n{context}"
+                msg = render_notification(self.db, "ddns_failed", **tpl_vars)
                 self._notify(group, msg)
                 self.db.record_event(
                     group_id=group_id,
@@ -591,7 +566,10 @@ class GroupRunner:
                     traffic[a["id"]] >= account_threshold_gb(group, a) for a in enabled_accounts
                 )
                 warn = "⚠️ 已有账号达到或超过阈值" if over_any else "✅ 所有账号均未达到阈值"
-                self._notify(group, f"📊 [{group['name']}] 每日 CDT 流量汇总\n{warn}\n{context}")
+                summary_msg = render_notification(
+                    self.db, "daily_summary", summary_status=warn, **tpl_vars
+                )
+                self._notify(group, summary_msg)
                 self.db.record_event(
                     group_id=group_id,
                     group_name=group["name"],

@@ -118,3 +118,27 @@ def test_auth_groups_accounts_import_and_logs(tmp_path: Path):
     assert _is_newer_version("1.0.0", "v1.0.1") is True
     assert _is_newer_version("1.0.0", "v1.0.0") is False
     assert _is_newer_version("1.2.0", "v1.1.9") is False
+
+    # 6. Telegram message templates: list, customize, preview, reset
+    tpls = client.get("/api/templates").json()
+    assert len(tpls) >= 8
+    handover_tpl = next(t for t in tpls if t["key"] == "handover")
+    assert handover_tpl["customized"] is False
+
+    updated_tpls = client.put(
+        "/api/templates",
+        json={"templates": {"handover": "自定义换班：{group} -> {active} ({unknown_ok})"}},
+    ).json()
+    handover_after = next(t for t in updated_tpls if t["key"] == "handover")
+    assert handover_after["customized"] is True
+    assert "自定义换班" in handover_after["content"]
+
+    prev = client.post(
+        "/api/templates/preview",
+        json={"content": handover_after["content"], "send": False},
+    ).json()
+    assert prev["ok"] is True
+    assert "香港 CDT 主线 -> hk1 ({unknown_ok})" in prev["rendered"]
+
+    reset_tpls = client.post("/api/templates/reset", json={"key": "handover"}).json()
+    assert next(t for t in reset_tpls if t["key"] == "handover")["customized"] is False

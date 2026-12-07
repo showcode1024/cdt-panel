@@ -28,6 +28,7 @@ from .logging_setup import (
 from .notifier import send_telegram_message
 from .scheduler import PanelScheduler
 from .security import SecretBox
+from .templates import list_templates, reset_templates, safe_render, sample_variables, save_custom_templates
 from .updater import PanelUpdater
 from .version import APP_NAME, __version__
 
@@ -113,6 +114,19 @@ class SettingsPayload(BaseModel):
     update_channel: Optional[str] = None
     github_repo: Optional[str] = None
     event_retention_count: Optional[int] = Field(default=None, ge=100, le=20000)
+
+
+class TemplatesUpdatePayload(BaseModel):
+    templates: Dict[str, str]
+
+
+class TemplateResetPayload(BaseModel):
+    key: Optional[str] = None
+
+
+class TemplatePreviewPayload(BaseModel):
+    content: str
+    send: bool = False
 
 
 # ---------- App Factory ----------
@@ -545,6 +559,43 @@ def create_app(
         chat_id = db.get_setting("global_telegram_chat_id", "")
         ok = send_telegram_message(token, chat_id, "✅ [CDT Panel] 全局 Telegram 通知测试成功！")
         return {"ok": ok, "detail": "测试消息已发送" if ok else "发送失败，请检查全局 Bot Token 与 Chat ID"}
+
+    # ---------- Telegram Templates ----------
+
+    @app.get("/api/templates")
+    def get_templates(_: Dict[str, Any] = Depends(require_auth)) -> List[Dict[str, Any]]:
+        return list_templates(db)
+
+    @app.put("/api/templates")
+    def put_templates(
+        payload: TemplatesUpdatePayload,
+        _: Dict[str, Any] = Depends(require_auth),
+    ) -> List[Dict[str, Any]]:
+        return save_custom_templates(db, payload.templates)
+
+    @app.post("/api/templates/reset")
+    def post_reset_templates(
+        payload: TemplateResetPayload,
+        _: Dict[str, Any] = Depends(require_auth),
+    ) -> List[Dict[str, Any]]:
+        return reset_templates(db, payload.key)
+
+    @app.post("/api/templates/preview")
+    def post_preview_template(
+        payload: TemplatePreviewPayload,
+        _: Dict[str, Any] = Depends(require_auth),
+    ) -> Dict[str, Any]:
+        rendered = safe_render(payload.content, sample_variables())
+        if payload.send:
+            token = db.get_setting("global_telegram_bot_token", "")
+            chat_id = db.get_setting("global_telegram_chat_id", "")
+            ok = send_telegram_message(token, chat_id, rendered)
+            return {
+                "ok": ok,
+                "rendered": rendered,
+                "detail": "预览消息已发送到 Telegram" if ok else "发送失败，请先配置全局 Telegram Bot Token 与 Chat ID",
+            }
+        return {"ok": True, "rendered": rendered}
 
     # ---------- Auto-Updater ----------
 

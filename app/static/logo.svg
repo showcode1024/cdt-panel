@@ -1,0 +1,21 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32" fill="none">
+  <style>
+    .bg { fill: #141418; stroke: #2b2b34; }
+    .fg { stroke: #f4f4f6; }
+    .dot { fill: #f4f4f6; }
+    @media (prefers-color-scheme: light) {
+      .bg { fill: #18181b; stroke: #18181b; }
+      .fg { stroke: #ffffff; }
+      .dot { fill: #ffffff; }
+    }
+  </style>
+  <rect class="bg" x="1" y="1" width="30" height="30" rx="8" stroke-width="1.5"/>
+  <!-- Upper handover arc -->
+  <path class="fg" d="M9.5 14.2A7 7 0 0 1 21.8 11.4" stroke-width="2.1" stroke-linecap="round"/>
+  <path class="fg" d="M22.2 8.6V11.8H19" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"/>
+  <!-- Lower handover arc -->
+  <path class="fg" d="M22.5 17.8A7 7 0 0 1 10.2 20.6" stroke-width="2.1" stroke-linecap="round"/>
+  <path class="fg" d="M9.8 23.4V20.2H13" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"/>
+  <!-- Center active node -->
+  <circle class="dot" cx="16" cy="16" r="2.1"/>
+</svg>

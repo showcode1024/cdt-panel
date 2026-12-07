@@ -71,9 +71,12 @@ class PanelScheduler:
             except Exception as exc:
                 LOG.error("调度循环读取轮换组失败: %s", exc)
 
-            # Periodic auto-update check
+            # Only poll GitHub when auto-update is explicitly enabled (no constant background checks)
             try:
-                if self.updater is not None:
+                if (
+                    self.updater is not None
+                    and self.db.get_setting("auto_update_enabled", "false").lower() == "true"
+                ):
                     check_hours = max(1, int(self.db.get_setting("auto_update_check_hours", "6") or 6))
                     if now_m - self._last_update_check >= check_hours * 3600:
                         self._last_update_check = now_m
