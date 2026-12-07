@@ -33,6 +33,7 @@ class RotationDecision:
     preferred_account_id: Optional[int]
     shift_key: str
     reason: str
+    shift_label: str = ""
 
 
 def parse_hhmm(value: str) -> int:
@@ -194,10 +195,12 @@ def resolve_preferred_account(
         shift_date = now.date()
         if parse_hhmm(start_t) > parse_hhmm(end_t) and (now.hour * 60 + now.minute) < parse_hhmm(end_t):
             shift_date = date.fromordinal(now.date().toordinal() - 1)
+        shift_name = (rule.get("name") or "").strip()
+        slot_label = f"{shift_name}（{start_t}–{end_t}）" if shift_name else f"第 {acc.get('priority', 1)} 班（{start_t}–{end_t}）"
         return ScheduleMatch(
             account_id=acc["id"],
             shift_key=f"{shift_date.isoformat()}-acc{acc['id']}-r{rule_id}-{start_t}-{end_t}",
-            rule_label=rule.get("name") or f"{start_t}-{end_t}",
+            rule_label=slot_label,
         )
 
     # 4. Fallback if no schedule rule covers the current time: pick highest priority account
@@ -229,6 +232,7 @@ def choose_rotation_decision(
             preferred_account_id=None,
             shift_key=f"{now.date().isoformat()}-idle",
             reason="轮换组内没有启用的账号",
+            shift_label="无班次",
         )
 
     match = resolve_preferred_account(group, enabled_accounts, now)
@@ -248,6 +252,7 @@ def choose_rotation_decision(
             reason=f"手动指定账号 {preferred['label']} 流量未超限"
             if is_manual
             else f"当班账号 {preferred['label']}（{match.rule_label}）流量未超限",
+            shift_label=match.rule_label,
         )
 
     # Preferred account exceeded threshold -> search remaining accounts in priority order
@@ -264,6 +269,7 @@ def choose_rotation_decision(
                 preferred_account_id=preferred["id"],
                 shift_key=match.shift_key,
                 reason=f"当班账号 {preferred['label']} 流量已达阈值({pref_traffic:.2f}/{pref_threshold:.0f} GiB)，故障转移至 {backup['label']}",
+                shift_label=match.rule_label,
             )
 
     return RotationDecision(
@@ -272,4 +278,5 @@ def choose_rotation_decision(
         preferred_account_id=preferred["id"],
         shift_key=match.shift_key,
         reason="组内所有启用账号流量均已达到阈值，触发全组熔断",
+        shift_label=match.rule_label,
     )

@@ -1,103 +1,192 @@
-"""Editable Telegram notification templates with safe placeholder rendering."""
+"""Editable Telegram HTML notification templates with structured account cards."""
 
 from __future__ import annotations
 
+import html
 import json
 import re
 from datetime import datetime
-from typing import Any, Dict, List
+from typing import Any, Dict, List, Optional
 
 from .db import Database
 
 TEMPLATE_SETTING_KEY = "telegram_templates_json"
+DIVIDER = "━━━━━━━━━━━━━━"
+
+REGION_LABELS: Dict[str, str] = {
+    "cn-hongkong": "中国香港",
+    "ap-southeast-1": "新加坡",
+    "ap-southeast-3": "马来西亚（吉隆坡）",
+    "ap-southeast-5": "印度尼西亚（雅加达）",
+    "ap-southeast-6": "菲律宾（马尼拉）",
+    "ap-southeast-7": "泰国（曼谷）",
+    "ap-northeast-1": "日本（东京）",
+    "ap-northeast-2": "韩国（首尔）",
+    "us-west-1": "美国（硅谷）",
+    "us-east-1": "美国（弗吉尼亚）",
+    "eu-central-1": "德国（法兰克福）",
+    "eu-west-1": "英国（伦敦）",
+    "cn-hangzhou": "华东1（杭州）",
+    "cn-shanghai": "华东2（上海）",
+    "cn-beijing": "华北2（北京）",
+    "cn-shenzhen": "华南1（深圳）",
+    "cn-guangzhou": "华南3（广州）",
+}
+
+
+def region_display_name(region_id: str) -> str:
+    return REGION_LABELS.get((region_id or "").strip(), region_id or "-")
+
+
+def format_account_blocks(
+    accounts: List[Dict[str, Any]],
+    traffic: Dict[int, float],
+    states: Dict[int, Any],
+    *,
+    active_account_id: Optional[int] = None,
+    ddns_short: Optional[str] = None,
+) -> str:
+    """Format account details into Telegram HTML blocks matching the structured card layout."""
+    # Running / active accounts first, then stopped accounts in priority order
+    ordered = sorted(
+        accounts,
+        key=lambda a: (
+            0 if (a["id"] == active_account_id or getattr(states.get(a["id"]), "running", False)) else 1,
+            int(a.get("priority", 1)),
+            int(a["id"]),
+        ),
+    )
+
+    blocks: List[str] = []
+    for acc in ordered:
+        aid = acc["id"]
+        st = states.get(aid)
+        tr = float(traffic.get(aid, 0.0) or 0.0)
+        is_running = bool(st and getattr(st, "running", False))
+        err = getattr(st, "error", None) if st else None
+        status = getattr(st, "status", None) if st else None
+        stopped_mode = getattr(st, "stopped_mode", None) if st else None
+        ip = getattr(st, "public_ip", None) if st else None
+
+        if err:
+            header = "🔴 <b>异常账号</b>"
+            status_line = f"┃ 🔴 状态：查询失败 ({html.escape(str(err)[:60])})"
+        elif is_running:
+            header = "🟢 <b>运行账号</b>"
+            status_line = f"┃ 🟢 状态：{html.escape(status or 'Running')}"
+        else:
+            header = "⚪ <b>停止账号</b>"
+            mode_suffix = f" ({html.escape(stopped_mode)})" if stopped_mode and stopped_mode != "Not-applicable" else ""
+            status_line = f"┃ ⚪ 状态：{html.escape(status or 'Stopped')}{mode_suffix}"
+
+        lines = [
+            header,
+            f"┃ 🏷 别名：{html.escape(str(acc.get('label') or '-'))}",
+            f"┃ 📦 实例：<code>{html.escape(str(acc.get('instance_id') or '-'))}</code>",
+            f"┃ 🌐 IP：{html.escape(ip or '无公网IP')}",
+        ]
+        if (is_running or aid == active_account_id) and ddns_short:
+            lines.append(f"┃ ☁️ DDNS：{ddns_short}")
+        lines.extend(
+            [
+                f"┃ 📍 地域：{html.escape(region_display_name(str(acc.get('region_id') or '')))}",
+                f"┃ 📈 流量：{tr:.2f} GB",
+                status_line,
+            ]
+        )
+        blocks.append("\n".join(lines))
+
+    return f"\n\n{DIVIDER}\n\n".join(blocks)
+
 
 TEMPLATE_DEFINITIONS: List[Dict[str, Any]] = [
     {
         "key": "handover",
         "label": "换班完成",
-        "variables": ["group", "shift", "active", "handover_note", "ddns", "context", "time"],
+        "variables": ["group", "shift", "active", "handover_note", "ddns", "ddns_short", "context", "time"],
         "default": (
-            "✅ [{group}] 换班完成\n"
-            "班次：{shift} | 活动账号：{active}\n"
-            "{handover_note}\n"
-            "{ddns}\n"
+            "✅ <b>CDT 换班完成报告（换班组：{group}）</b>\n\n"
+            "🕒 <b>当前班次：</b>{shift}\n"
+            f"{DIVIDER}\n\n"
             "{context}"
         ),
     },
     {
         "key": "handover_failed",
         "label": "换班异常",
-        "variables": ["group", "shift", "active", "ddns", "context", "time"],
+        "variables": ["group", "shift", "active", "ddns", "ddns_short", "context", "time"],
         "default": (
-            "⚠️ [{group}] 换班异常\n"
-            "班次 {shift} 未在超时窗口内完成或 DDNS 失败。\n"
-            "{ddns}\n"
+            "⚠️ <b>CDT 换班异常告警（换班组：{group}）</b>\n\n"
+            "🕒 <b>目标班次：</b>{shift}\n"
+            "☁️ <b>DDNS：</b>{ddns}\n"
+            f"{DIVIDER}\n\n"
             "{context}"
         ),
     },
     {
         "key": "failover",
         "label": "故障转移",
-        "variables": ["group", "active", "reason", "handover_note", "ddns", "context", "time"],
+        "variables": ["group", "shift", "active", "reason", "handover_note", "ddns", "ddns_short", "context", "time"],
         "default": (
-            "⚠️ [{group}] 临时换班/故障转移\n"
-            "{reason}\n"
-            "{handover_note}\n"
-            "{ddns}\n"
+            "⚠️ <b>CDT 故障转移报告（换班组：{group}）</b>\n\n"
+            "📌 <b>触发原因：</b>{reason}\n"
+            f"{DIVIDER}\n\n"
             "{context}"
         ),
     },
     {
         "key": "manual_switch",
         "label": "手动切换",
-        "variables": ["group", "active", "reason", "handover_note", "ddns", "context", "time"],
+        "variables": ["group", "shift", "active", "reason", "handover_note", "ddns", "ddns_short", "context", "time"],
         "default": (
-            "🔁 [{group}] 手动切换\n"
-            "{reason}\n"
-            "{handover_note}\n"
-            "{ddns}\n"
+            "🔁 <b>CDT 手动切换报告（换班组：{group}）</b>\n\n"
+            "🕒 <b>当前班次：</b>{shift}\n"
+            f"{DIVIDER}\n\n"
             "{context}"
         ),
     },
     {
         "key": "recovery",
         "label": "抢占恢复",
-        "variables": ["group", "active", "ddns", "context", "time"],
+        "variables": ["group", "shift", "active", "ddns", "ddns_short", "context", "time"],
         "default": (
-            "🟢 [{group}] 抢占恢复\n"
-            "检测到活动实例 {active} 异常离线，已重新拉起并确认运行。\n"
-            "{ddns}\n"
+            "🟢 <b>CDT 抢占恢复报告（换班组：{group}）</b>\n\n"
+            "⚡ 活动实例 <b>{active}</b> 离线后已自动拉起并确认运行\n"
+            f"{DIVIDER}\n\n"
             "{context}"
         ),
     },
     {
         "key": "recovery_failed",
         "label": "抢占恢复异常",
-        "variables": ["group", "active", "ddns", "context", "time"],
+        "variables": ["group", "shift", "active", "ddns", "ddns_short", "context", "time"],
         "default": (
-            "⚠️ [{group}] 抢占恢复异常\n"
-            "活动实例 {active} 疑似被回收，但拉起或 DDNS 未完成。\n"
-            "{ddns}\n"
+            "⚠️ <b>CDT 抢占恢复异常（换班组：{group}）</b>\n\n"
+            "⚡ 活动实例 <b>{active}</b> 拉起或 DDNS 同步未完成\n"
+            "☁️ <b>DDNS：</b>{ddns}\n"
+            f"{DIVIDER}\n\n"
             "{context}"
         ),
     },
     {
         "key": "circuit_breaker",
         "label": "全局熔断",
-        "variables": ["group", "context", "time"],
+        "variables": ["group", "shift", "context", "time"],
         "default": (
-            "🚨 [{group}] 全局熔断\n"
-            "所有账号 CDT 流量均达阈值，已确认全员 Stopped / StopCharging。\n"
+            "🚨 <b>CDT 全局熔断报告（换班组：{group}）</b>\n\n"
+            "⛔ 组内所有账号均已达到流量阈值，全员已停止计费\n"
+            f"{DIVIDER}\n\n"
             "{context}"
         ),
     },
     {
         "key": "ddns_failed",
         "label": "DDNS 失败",
-        "variables": ["group", "active", "ddns", "context", "time"],
+        "variables": ["group", "active", "ddns", "ddns_short", "context", "time"],
         "default": (
-            "⚠️ [{group}] DDNS 同步失败\n"
-            "{ddns}\n"
+            "⚠️ <b>CDT DDNS 同步失败（换班组：{group}）</b>\n\n"
+            "☁️ <b>详情：</b>{ddns}\n"
+            f"{DIVIDER}\n\n"
             "{context}"
         ),
     },
@@ -106,8 +195,10 @@ TEMPLATE_DEFINITIONS: List[Dict[str, Any]] = [
         "label": "每日流量汇总",
         "variables": ["group", "summary_status", "context", "time"],
         "default": (
-            "📊 [{group}] 每日 CDT 流量汇总\n"
-            "{summary_status}\n"
+            "📊 <b>CDT 每日流量汇总（换班组：{group}）</b>\n\n"
+            "📌 <b>状态：</b>{summary_status}\n"
+            "🕒 <b>时间：</b>{time}\n"
+            f"{DIVIDER}\n\n"
             "{context}"
         ),
     },
@@ -189,23 +280,40 @@ def render_notification(db: Database, key: str, **variables: Any) -> str:
     custom = load_custom_templates(db)
     tpl = custom.get(key) or DEFAULT_BY_KEY.get(key, "")
     ctx = dict(variables)
-    ctx.setdefault("time", datetime.now().astimezone().strftime("%Y-%m-%d %H:%M:%S"))
+    ctx.setdefault("time", datetime.now().astimezone().strftime("%Y-%m-%d %H:%M"))
     return safe_render(tpl, ctx)
 
 
 def sample_variables() -> Dict[str, str]:
+    from types import SimpleNamespace
+
+    sample_accounts = [
+        {"id": 1, "label": "香港-主力", "priority": 1, "instance_id": "i-demo00000000000001", "region_id": "cn-hongkong"},
+        {"id": 2, "label": "香港-备用", "priority": 2, "instance_id": "i-demo00000000000002", "region_id": "cn-hongkong"},
+        {"id": 3, "label": "新加坡-二线", "priority": 3, "instance_id": "i-demo00000000000003", "region_id": "ap-southeast-1"},
+    ]
+    sample_traffic = {1: 148.62, 2: 121.35, 3: 96.08}
+    sample_states = {
+        1: SimpleNamespace(running=True, status="Running", stopped_mode="Not-applicable", public_ip="47.243.12.32", error=None),
+        2: SimpleNamespace(running=False, status="Stopped", stopped_mode="StopCharging", public_ip="47.243.13.33", error=None),
+        3: SimpleNamespace(running=False, status="Stopped", stopped_mode="StopCharging", public_ip="47.243.14.34", error=None),
+    }
+    blocks = format_account_blocks(
+        sample_accounts,
+        sample_traffic,
+        sample_states,
+        active_account_id=1,
+        ddns_short="✅ 已同步",
+    )
     return {
-        "group": "香港 CDT 主线",
-        "shift": "2026-12-08-acc1-00:00-08:00",
-        "active": "hk1",
-        "reason": "当班账号 hk2 流量已达阈值(189.20/188 GiB)，故障转移至 hk1",
-        "handover_note": "切换缓冲期保留旧实例 [hk2] 300 秒。",
-        "ddns": "DDNS：成功（updated，IP=8.218.191.32，TTL=300s；Cloudflare A 记录已更新）",
+        "group": "港新联合保活",
+        "shift": "第 2 班（12:00–24:00）",
+        "active": "香港-主力",
+        "reason": "当班账号 香港-备用 流量已达阈值(188.40/188 GiB)，故障转移至 香港-主力",
+        "handover_note": "切换缓冲期保留旧实例 [香港-备用] 300 秒。",
+        "ddns": "成功（updated，IP=47.243.12.32，TTL=300s）",
+        "ddns_short": "✅ 已同步",
         "summary_status": "✅ 所有账号均未达到阈值",
-        "context": (
-            "轮换组：香港 CDT 主线\n"
-            "• hk1: 64.25/188 GiB | Running / Not-applicable (8.218.191.32)\n"
-            "• hk2: 148.80/188 GiB | Stopped / StopCharging (8.218.201.9)"
-        ),
-        "time": datetime.now().astimezone().strftime("%Y-%m-%d %H:%M:%S"),
+        "context": blocks,
+        "time": datetime.now().astimezone().strftime("%Y-%m-%d %H:%M"),
     }

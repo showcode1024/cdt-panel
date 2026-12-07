@@ -138,7 +138,17 @@ def test_auth_groups_accounts_import_and_logs(tmp_path: Path):
         json={"content": handover_after["content"], "send": False},
     ).json()
     assert prev["ok"] is True
-    assert "香港 CDT 主线 -> hk1 ({unknown_ok})" in prev["rendered"]
+    assert "港新联合保活 -> 香港-主力 ({unknown_ok})" in prev["rendered"]
+
+    # Default handover preview includes structured HTML account blocks
+    default_prev = client.post(
+        "/api/templates/preview",
+        json={"content": handover_tpl["default_content"], "send": False},
+    ).json()
+    assert "🟢 <b>运行账号</b>" in default_prev["rendered"]
+    assert "⚪ <b>停止账号</b>" in default_prev["rendered"]
+    assert "<code>i-demo00000000000001</code>" in default_prev["rendered"]
+    assert "┃ ☁️ DDNS：✅ 已同步" in default_prev["rendered"]
 
     reset_tpls = client.post("/api/templates/reset", json={"key": "handover"}).json()
     assert next(t for t in reset_tpls if t["key"] == "handover")["customized"] is False

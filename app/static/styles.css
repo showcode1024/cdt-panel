@@ -571,6 +571,30 @@ html, body {
   max-height: 180px;
   overflow: auto;
 }
+.tg-preview {
+  margin: 6px 0 0;
+  padding: 14px 16px;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  font-family: var(--font-sans);
+  font-size: 13px;
+  line-height: 1.65;
+  color: var(--text);
+  white-space: pre-wrap;
+  max-height: 440px;
+  overflow: auto;
+}
+.tg-preview b { font-weight: 600; color: var(--text); }
+.tg-preview code {
+  font-family: var(--font-mono);
+  font-size: 12px;
+  padding: 1px 6px;
+  border-radius: 4px;
+  background: var(--surface-subtle);
+  border: 1px solid var(--border);
+  color: var(--text-2);
+}
 
 /* Template editor & single-line bottom updater */
 .tpl-bar {

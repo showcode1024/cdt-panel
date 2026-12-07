@@ -15,7 +15,7 @@ from .db import Database
 from .ddns import DdnsResult, sync_cloudflare_a_record
 from .notifier import send_telegram_message
 from .schedule import account_threshold_gb, choose_rotation_decision
-from .templates import render_notification
+from .templates import format_account_blocks, render_notification
 
 LOG = logging.getLogger("cdt_panel.engine")
 
@@ -425,16 +425,33 @@ class GroupRunner:
                 else "本轮无运行中的旧实例，无需缓冲。"
             )
 
-            # Notifications & structured event log (rendered via editable Telegram templates)
+            # Notifications & structured event log (rendered via editable Telegram HTML templates)
+            import html as _html
+
+            if ddns_result.action in {"updated", "unchanged"} and ddns_result.ok:
+                ddns_short = "✅ 已同步"
+            elif ddns_result.action == "skipped":
+                ddns_short = "⏭ 未启用"
+            else:
+                ddns_short = "❌ 同步失败"
+
+            tg_blocks = format_account_blocks(
+                enabled_accounts,
+                traffic,
+                final,
+                active_account_id=decision.active_account_id,
+                ddns_short=ddns_short if cf_enabled else None,
+            )
             tpl_vars = {
-                "group": group["name"],
-                "shift": decision.shift_key,
-                "active": active_label,
-                "reason": decision.reason,
-                "handover_note": handover_note,
-                "ddns": self._format_ddns(ddns_result),
-                "context": context,
-                "time": now.strftime("%Y-%m-%d %H:%M:%S"),
+                "group": _html.escape(group["name"]),
+                "shift": _html.escape(decision.shift_label or decision.shift_key),
+                "active": _html.escape(active_label),
+                "reason": _html.escape(decision.reason),
+                "handover_note": _html.escape(handover_note),
+                "ddns": _html.escape(self._format_ddns(ddns_result)),
+                "ddns_short": ddns_short,
+                "context": tg_blocks,
+                "time": now.strftime("%Y-%m-%d %H:%M"),
             }
             if decision.mode == "circuit_breaker":
                 if converged and state.get("mode") != "circuit_breaker":

@@ -788,6 +788,15 @@
     }
   });
 
+  function renderTelegramSafeHtml(raw) {
+    let safe = esc(raw || "");
+    for (const tag of ["b", "i", "code", "u", "s"]) {
+      const re = new RegExp(`&lt;${tag}&gt;([\\s\\S]*?)&lt;/${tag}&gt;`, "g");
+      safe = safe.replace(re, `<${tag}>$1</${tag}>`);
+    }
+    return safe;
+  }
+
   $("btn-tpl-preview").addEventListener("click", async () => {
     try {
       const res = await api("/api/templates/preview", {
@@ -795,7 +804,7 @@
         body: JSON.stringify({ content: $("tpl-content").value, send: false }),
       });
       const box = $("tpl-preview-box");
-      box.textContent = res.rendered || "";
+      box.innerHTML = renderTelegramSafeHtml(res.rendered || "");
       box.classList.remove("hidden");
     } catch (err) {
       toast(err.message, "err");
