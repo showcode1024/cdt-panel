@@ -575,28 +575,6 @@ class GroupRunner:
                     detail=f"{self._format_ddns(ddns_result)}\n{context}",
                 )
 
-            # Daily summary notification (e.g. 23:58)
-            summary_hm = (group.get("daily_summary_time") or "23:58").strip()
-            today_str = now.date().isoformat()
-            if now.strftime("%H:%M") == summary_hm and state.get("last_summary_date") != today_str:
-                over_any = any(
-                    traffic[a["id"]] >= account_threshold_gb(group, a) for a in enabled_accounts
-                )
-                warn = "⚠️ 已有账号达到或超过阈值" if over_any else "✅ 所有账号均未达到阈值"
-                summary_msg = render_notification(
-                    self.db, "daily_summary", summary_status=warn, **tpl_vars
-                )
-                self._notify(group, summary_msg)
-                self.db.record_event(
-                    group_id=group_id,
-                    group_name=group["name"],
-                    level="INFO",
-                    event_type="daily_summary",
-                    summary=f"已发送每日流量汇总 ({today_str})",
-                    detail=context,
-                )
-                state["last_summary_date"] = today_str
-
             # Persist group runtime state
             state["initialized"] = True
             if bootstrap:

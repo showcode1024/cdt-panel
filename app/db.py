@@ -46,7 +46,6 @@ CREATE TABLE IF NOT EXISTS rotation_groups (
     cloudflare_record_name TEXT NOT NULL DEFAULT '',
     telegram_bot_token TEXT NOT NULL DEFAULT '',
     telegram_chat_id TEXT NOT NULL DEFAULT '',
-    daily_summary_time TEXT NOT NULL DEFAULT '23:58',
     manual_active_account_id INTEGER,
     runtime_state_json TEXT NOT NULL DEFAULT '{}',
     created_at TEXT NOT NULL,
@@ -240,7 +239,6 @@ class Database:
             "has_telegram_bot_token": bool(tg_token),
             "telegram_bot_token_masked": mask_secret(tg_token),
             "telegram_chat_id": row["telegram_chat_id"],
-            "daily_summary_time": row["daily_summary_time"],
             "manual_active_account_id": row["manual_active_account_id"],
             "runtime_state": runtime_state,
             "created_at": row["created_at"],
@@ -354,9 +352,9 @@ class Database:
                     healthcheck_port, healthcheck_timeout_seconds,
                     cloudflare_enabled, cloudflare_api_token, cloudflare_zone_id,
                     cloudflare_record_id, cloudflare_record_name,
-                    telegram_bot_token, telegram_chat_id, daily_summary_time,
+                    telegram_bot_token, telegram_chat_id,
                     created_at, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     payload["name"].strip(),
@@ -379,7 +377,6 @@ class Database:
                     payload.get("cloudflare_record_name", "").strip(),
                     tg_token,
                     payload.get("telegram_chat_id", "").strip(),
-                    payload.get("daily_summary_time", "23:58").strip(),
                     now,
                     now,
                 ),
@@ -420,7 +417,7 @@ class Database:
                     healthcheck_port = ?, healthcheck_timeout_seconds = ?,
                     cloudflare_enabled = ?, cloudflare_api_token = ?, cloudflare_zone_id = ?,
                     cloudflare_record_id = ?, cloudflare_record_name = ?,
-                    telegram_bot_token = ?, telegram_chat_id = ?, daily_summary_time = ?,
+                    telegram_bot_token = ?, telegram_chat_id = ?,
                     updated_at = ?
                 WHERE id = ?
                 """,
@@ -445,7 +442,6 @@ class Database:
                     payload.get("cloudflare_record_name", existing["cloudflare_record_name"]).strip(),
                     tg_token,
                     payload.get("telegram_chat_id", existing["telegram_chat_id"]).strip(),
-                    payload.get("daily_summary_time", existing["daily_summary_time"]).strip(),
                     utc_now_iso(),
                     group_id,
                 ),

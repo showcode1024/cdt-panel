@@ -440,7 +440,6 @@
     $("grp-rr-anchor").value = group ? group.round_robin_anchor : "2026-01-01";
     $("grp-threshold").value = group ? group.default_traffic_threshold_gb : 188;
     $("grp-interval").value = group ? group.check_interval_seconds : 60;
-    $("grp-summary-time").value = group ? group.daily_summary_time : "23:58";
     $("grp-dns-grace").value = group ? group.dns_grace_seconds : 180;
     $("grp-verify-timeout").value = group ? group.verify_timeout_seconds : 600;
     $("grp-hc-port").value = group ? group.healthcheck_port : 0;
@@ -480,7 +479,6 @@
       round_robin_anchor: $("grp-rr-anchor").value || "2026-01-01",
       default_traffic_threshold_gb: Number($("grp-threshold").value) || 188,
       check_interval_seconds: Number($("grp-interval").value) || 60,
-      daily_summary_time: $("grp-summary-time").value.trim() || "23:58",
       dns_grace_seconds: Number($("grp-dns-grace").value) || 0,
       verify_timeout_seconds: Number($("grp-verify-timeout").value) || 600,
       healthcheck_port: Number($("grp-hc-port").value) || 0,

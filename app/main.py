@@ -81,7 +81,6 @@ class GroupPayload(BaseModel):
     cloudflare_record_name: str = ""
     telegram_bot_token: Optional[str] = None
     telegram_chat_id: str = ""
-    daily_summary_time: str = "23:58"
 
 
 class AccountPayload(BaseModel):

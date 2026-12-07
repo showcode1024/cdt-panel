@@ -190,18 +190,6 @@ TEMPLATE_DEFINITIONS: List[Dict[str, Any]] = [
             "{context}"
         ),
     },
-    {
-        "key": "daily_summary",
-        "label": "每日流量汇总",
-        "variables": ["group", "summary_status", "context", "time"],
-        "default": (
-            "📊 <b>CDT 每日流量汇总（换班组：{group}）</b>\n\n"
-            "📌 <b>状态：</b>{summary_status}\n"
-            "🕒 <b>时间：</b>{time}\n"
-            f"{DIVIDER}\n\n"
-            "{context}"
-        ),
-    },
 ]
 
 DEFAULT_BY_KEY: Dict[str, str] = {item["key"]: item["default"] for item in TEMPLATE_DEFINITIONS}
@@ -313,7 +301,6 @@ def sample_variables() -> Dict[str, str]:
         "handover_note": "切换缓冲期保留旧实例 [香港-备用] 300 秒。",
         "ddns": "成功（updated，IP=47.243.12.32，TTL=300s）",
         "ddns_short": "✅ 已同步",
-        "summary_status": "✅ 所有账号均未达到阈值",
         "context": blocks,
         "time": datetime.now().astimezone().strftime("%Y-%m-%d %H:%M"),
     }
