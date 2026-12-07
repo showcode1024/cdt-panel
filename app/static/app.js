@@ -1,26 +1,37 @@
-/* CDT Panel Frontend Application */
+/* CDT Panel — Minimalist Frontend Controller */
 (() => {
   const state = {
-    auth: null,
     overview: null,
     activeTab: "groups",
-    activeLogSubtab: "events",
+    logMode: "events",
     pollTimer: null,
   };
 
   const $ = (id) => document.getElementById(id);
 
-  function toast(msg, type = "info") {
-    const box = $("toast-container");
+  // ---------- Theme ----------
+  function applyTheme(theme) {
+    document.documentElement.dataset.theme = theme;
+    localStorage.setItem("cdt_theme", theme);
+  }
+  applyTheme(localStorage.getItem("cdt_theme") || "dark");
+  $("btn-theme").addEventListener("click", () => {
+    const next = document.documentElement.dataset.theme === "light" ? "dark" : "light";
+    applyTheme(next);
+  });
+
+  // ---------- Helpers ----------
+  function toast(msg, kind = "info") {
+    const dotClass = kind === "ok" ? "dot-green" : kind === "err" ? "dot-red" : "dot-amber";
     const el = document.createElement("div");
-    el.className = `toast ${type}`;
-    el.textContent = msg;
-    box.appendChild(el);
-    setTimeout(() => el.remove(), 4200);
+    el.className = "toast";
+    el.innerHTML = `<span class="dot ${dotClass}"></span><span>${esc(msg)}</span>`;
+    $("toast-container").appendChild(el);
+    setTimeout(() => el.remove(), 3800);
   }
 
-  function esc(str) {
-    return String(str ?? "")
+  function esc(val) {
+    return String(val ?? "")
       .replace(/&/g, "&amp;")
       .replace(/</g, "&lt;")
       .replace(/>/g, "&gt;")
@@ -30,21 +41,26 @@
   function formatBytes(bytes) {
     if (!bytes || bytes <= 0) return "0 B";
     const units = ["B", "KB", "MB", "GB"];
-    let idx = 0;
-    let val = bytes;
-    while (val >= 1024 && idx < units.length - 1) {
-      val /= 1024;
-      idx++;
+    let i = 0;
+    let v = bytes;
+    while (v >= 1024 && i < units.length - 1) {
+      v /= 1024;
+      i++;
     }
-    return `${val.toFixed(idx === 0 ? 0 : 1)} ${units[idx]}`;
+    return `${v.toFixed(i === 0 ? 0 : 1)} ${units[i]}`;
+  }
+
+  function formatTimeShort(iso) {
+    if (!iso) return "";
+    return String(iso).replace("T", " ").slice(5, 16);
   }
 
   async function api(url, opts = {}) {
     const headers = Object.assign({ "Content-Type": "application/json" }, opts.headers || {});
     const res = await fetch(url, { ...opts, headers, credentials: "same-origin" });
     if (res.status === 401 && !url.startsWith("/api/auth/")) {
-      showAuthScreen(false);
-      throw new Error("会话已过期，请重新登录");
+      showAuth(false);
+      throw new Error("请重新登录");
     }
     const text = await res.text();
     let data = {};
@@ -53,14 +69,32 @@
     } catch {
       data = { detail: text };
     }
-    if (!res.ok) {
-      throw new Error(data.detail || data.message || `请求失败 (${res.status})`);
-    }
+    if (!res.ok) throw new Error(data.detail || data.message || `HTTP ${res.status}`);
     return data;
   }
 
+  function closeAllMenus(except) {
+    document.querySelectorAll("details.menu[open]").forEach((m) => {
+      if (m !== except) m.removeAttribute("open");
+    });
+  }
+
+  document.addEventListener("click", (e) => {
+    const closeId = e.target.dataset?.close;
+    if (closeId) closeModal(closeId);
+    const insideMenu = e.target.closest("details.menu");
+    closeAllMenus(insideMenu);
+  });
+
+  document.addEventListener("keydown", (e) => {
+    if (e.key === "Escape") {
+      document.querySelectorAll(".modal:not(.hidden)").forEach((m) => m.classList.add("hidden"));
+      closeAllMenus(null);
+    }
+  });
+
   // ---------- Auth ----------
-  function showAuthScreen(needsSetup) {
+  function showAuth(needsSetup) {
     if (state.pollTimer) {
       clearInterval(state.pollTimer);
       state.pollTimer = null;
@@ -68,44 +102,32 @@
     $("app-shell").classList.add("hidden");
     $("auth-screen").classList.remove("hidden");
     $("auth-confirm-wrap").classList.toggle("hidden", !needsSetup);
-    $("auth-submit-btn").textContent = needsSetup ? "创建管理员并进入面板" : "登录面板";
-    $("auth-subtitle").textContent = needsSetup
-      ? "首次使用，请设置 CDT Panel 管理员账号密码"
-      : "阿里云 CDT 多账号轮换与无感切换面板";
+    $("auth-heading").textContent = needsSetup ? "初始化 CDT Panel" : "CDT Panel";
+    $("auth-submit-btn").textContent = needsSetup ? "创建管理员" : "登录";
     $("auth-form").dataset.mode = needsSetup ? "setup" : "login";
   }
 
   async function boot() {
     try {
       const auth = await api("/api/auth/status");
-      state.auth = auth;
-      $("auth-version").textContent = `v${auth.version}`;
       $("nav-version").textContent = `v${auth.version}`;
-      if (auth.needs_setup) {
-        showAuthScreen(true);
-      } else if (!auth.authenticated) {
-        showAuthScreen(false);
-      } else {
-        enterApp(auth.username);
-      }
-    } catch (e) {
-      toast(`初始化失败: ${e.message}`, "err");
+      if (auth.needs_setup) showAuth(true);
+      else if (!auth.authenticated) showAuth(false);
+      else enterApp();
+    } catch (err) {
+      toast(err.message, "err");
     }
   }
 
-  function enterApp(username) {
+  function enterApp() {
     $("auth-screen").classList.add("hidden");
     $("app-shell").classList.remove("hidden");
-    $("nav-user").textContent = username || "admin";
     loadOverview();
     loadSettings();
     if (!state.pollTimer) {
       state.pollTimer = setInterval(() => {
         if (state.activeTab === "groups") loadOverview(true);
-        else if (state.activeTab === "logs") {
-          if (state.activeLogSubtab === "events") loadEvents();
-          else loadRawLogs();
-        }
+        else if (state.activeTab === "logs") loadLogsView();
       }, 15000);
     }
   }
@@ -115,22 +137,18 @@
     const mode = e.target.dataset.mode;
     const username = $("auth-username").value.trim();
     const password = $("auth-password").value;
-    if (mode === "setup") {
-      const confirm = $("auth-password-confirm").value;
-      if (password !== confirm) {
-        toast("两次输入的密码不一致", "err");
-        return;
-      }
+    if (mode === "setup" && password !== $("auth-password-confirm").value) {
+      toast("两次密码不一致", "err");
+      return;
     }
     try {
-      const res = await api(mode === "setup" ? "/api/auth/setup" : "/api/auth/login", {
+      await api(mode === "setup" ? "/api/auth/setup" : "/api/auth/login", {
         method: "POST",
         body: JSON.stringify({ username, password }),
       });
       $("auth-password").value = "";
       $("auth-password-confirm").value = "";
-      toast(mode === "setup" ? "管理员创建成功" : "登录成功", "ok");
-      enterApp(res.username);
+      enterApp();
     } catch (err) {
       toast(err.message, "err");
     }
@@ -138,34 +156,33 @@
 
   $("btn-logout").addEventListener("click", async () => {
     await api("/api/auth/logout", { method: "POST" });
-    showAuthScreen(false);
+    showAuth(false);
   });
 
-  // ---------- Navigation ----------
+  // ---------- Tabs ----------
   function switchTab(tab) {
     state.activeTab = tab;
-    document.querySelectorAll(".nav-tab").forEach((b) => {
-      b.classList.toggle("active", b.dataset.tab === tab);
+    document.querySelectorAll(".nav-item").forEach((btn) => {
+      const active = btn.dataset.tab === tab;
+      btn.classList.toggle("active", active);
+      if (active) btn.setAttribute("aria-current", "page");
+      else btn.removeAttribute("aria-current");
     });
-    document.querySelectorAll(".tab-panel").forEach((p) => {
-      p.classList.toggle("hidden", p.id !== `tab-${tab}`);
+    document.querySelectorAll(".tab-panel").forEach((panel) => {
+      panel.classList.toggle("hidden", panel.id !== `tab-${tab}`);
     });
     if (tab === "groups") loadOverview();
-    if (tab === "logs") {
-      if (state.activeLogSubtab === "events") loadEvents();
-      else loadRawLogs();
-    }
+    if (tab === "logs") loadLogsView();
     if (tab === "settings") loadSettings();
   }
 
   $("nav-tabs").addEventListener("click", (e) => {
-    const btn = e.target.closest(".nav-tab");
+    const btn = e.target.closest(".nav-item");
     if (btn) switchTab(btn.dataset.tab);
   });
+  $("nav-update-dot").addEventListener("click", () => switchTab("settings"));
 
-  $("nav-update-pill").addEventListener("click", () => switchTab("settings"));
-
-  // ---------- Overview & Groups ----------
+  // ---------- Groups Overview ----------
   async function loadOverview(silent = false) {
     try {
       const data = await api("/api/overview");
@@ -176,189 +193,174 @@
     }
   }
 
-  function renderScheduleSummary(acc, group) {
+  function formatSchedule(acc, group) {
     if (group.schedule_mode === "round_robin_days") {
-      return `<span class="rule-pill">顺位 #${acc.priority} · 每 ${group.round_robin_days} 天轮换</span>`;
+      return `每 ${group.round_robin_days} 天 · #${acc.priority}`;
     }
     const rules = acc.schedules || [];
-    if (!rules.length) {
-      return `<span class="rule-pill">未设时段（作为故障转移备用）</span>`;
-    }
+    if (!rules.length) return "备用";
     const dayMap = { 1: "一", 2: "二", 3: "三", 4: "四", 5: "五", 6: "六", 7: "日" };
     return rules
       .map((r) => {
         const w = (r.weekdays || "1,2,3,4,5,6,7").split(",").map((x) => x.trim()).filter(Boolean);
-        let wLabel = "每天";
-        if (w.length < 7 && w.length > 0) {
-          wLabel = "周" + w.map((x) => dayMap[x] || x).join("");
-        }
-        const dom = r.days_of_month && r.days_of_month !== "*" ? ` · 日期:${r.days_of_month}` : "";
-        return `<span class="rule-pill">${esc(r.start_time)}-${esc(r.end_time)} (${esc(wLabel)}${esc(dom)})</span>`;
+        const wStr = w.length > 0 && w.length < 7 ? ` 周${w.map((x) => dayMap[x] || x).join("")}` : "";
+        const dom = r.days_of_month && r.days_of_month !== "*" ? ` ${r.days_of_month}` : "";
+        return `${r.start_time}–${r.end_time}${wStr}${dom}`;
       })
-      .join("");
+      .join(" / ");
   }
 
-  function renderModeBadge(mode) {
-    const map = {
-      normal: ["正常运行", "badge-green"],
-      manual: ["手动锁定", "badge-warn"],
-      failover: ["故障转移中", "badge-warn"],
-      circuit_breaker: ["全组熔断停机", "badge-red"],
-      circuit_breaker_pending: ["熔断停机中", "badge-red"],
-    };
-    const [text, cls] = map[mode] || ["待巡检", "badge-neutral"];
-    return `<span class="badge ${cls}">${text}</span>`;
+  function groupDotClass(group) {
+    const mode = group.runtime_state?.mode;
+    if (!group.enabled) return "dot-muted";
+    if (mode === "circuit_breaker" || mode === "circuit_breaker_pending") return "dot-red";
+    if (mode === "failover" || mode === "manual") return "dot-amber";
+    return "dot-green";
+  }
+
+  function groupAlertTag(group) {
+    const mode = group.runtime_state?.mode;
+    if (group.is_running_check) return `<span class="group-state-tag">巡检中</span>`;
+    if (mode === "failover") return `<span class="group-state-tag">故障转移</span>`;
+    if (mode === "circuit_breaker" || mode === "circuit_breaker_pending") {
+      return `<span class="group-state-tag danger">已熔断</span>`;
+    }
+    if (!group.enabled) return `<span class="group-sub">已暂停</span>`;
+    return "";
   }
 
   function renderOverview(data) {
     const s = data.stats;
     $("kpi-groups").textContent = s.group_count;
-    $("kpi-groups-sub").textContent = `启用 ${s.enabled_group_count} 个`;
     $("kpi-accounts").textContent = s.account_count;
     $("kpi-running").textContent = s.running_instances;
     $("kpi-traffic").textContent = `${Number(s.total_traffic_gb || 0).toFixed(2)} GiB`;
-    $("kpi-log-size").textContent = `日志占用 ${formatBytes(data.log_stats?.total_bytes || 0)}`;
-    $("log-disk-badge").textContent = `日志占用：${formatBytes(data.log_stats?.total_bytes || 0)} / 上限 ${formatBytes(
-      (data.log_stats?.max_bytes_per_file || 0) * ((data.log_stats?.backup_count || 0) + 1)
-    )}`;
+    $("kpi-log-size").textContent = formatBytes(data.log_stats?.total_bytes || 0);
+
+    const maxLog = (data.log_stats?.max_bytes_per_file || 0) * ((data.log_stats?.backup_count || 0) + 1);
+    $("log-disk-badge").textContent = `${formatBytes(data.log_stats?.total_bytes || 0)} / ${formatBytes(maxLog)}`;
 
     const upd = data.updater || {};
-    $("nav-update-pill").classList.toggle("hidden", !upd.has_update);
-    if (upd.has_update) {
-      $("nav-update-pill").textContent = `新版本 ${upd.latest_version}`;
-    }
+    $("nav-update-dot").classList.toggle("hidden", !upd.has_update);
+    if (upd.has_update) $("nav-update-text").textContent = upd.latest_version;
 
     const container = $("groups-container");
     if (!data.groups.length) {
-      container.innerHTML = `
-        <div class="empty-state">
-          <h3>还没有轮换组</h3>
-          <p>点击右上角「+ 新建轮换组」，或「导入旧版 .env」快速迁移现有配置。</p>
-        </div>`;
+      container.innerHTML = `<div class="empty-block">暂无轮换组</div>`;
       return;
     }
 
     container.innerHTML = data.groups
       .map((g) => {
         const rs = g.runtime_state || {};
-        const activeId = rs.active_account_id;
-        const pinnedAcc = g.accounts.find((a) => a.id === g.manual_active_account_id);
-        const schedBadge =
-          g.schedule_mode === "round_robin_days"
-            ? `每 ${g.round_robin_days} 天轮换`
-            : "自定义时段排班";
+        const pinned = g.accounts.find((a) => a.id === g.manual_active_account_id);
+        const metaParts = [];
+        if (g.cloudflare_enabled && g.cloudflare_record_name) metaParts.push(g.cloudflare_record_name);
+        if (rs.active_ip) metaParts.push(rs.active_ip);
+        if (rs.last_run_at) metaParts.push(formatTimeShort(rs.last_run_at));
 
-        const accountsHtml = g.accounts.length
-          ? `<div class="table-wrap"><table class="acc-table">
-              <thead>
-                <tr>
-                  <th>优先级 / 账号</th>
-                  <th>ECS 实例</th>
-                  <th>状态 & 公网 IP</th>
-                  <th>当月 CDT 流量</th>
-                  <th>值班时间规则</th>
-                  <th>操作</th>
-                </tr>
-              </thead>
-              <tbody>
-                ${g.accounts
-                  .map((a) => {
-                    const th = a.traffic_threshold_gb ?? g.default_traffic_threshold_gb;
-                    const used = a.last_traffic_gb ?? 0;
-                    const pct = th > 0 ? Math.min(100, (used / th) * 100) : 0;
-                    const fillCls = pct >= 95 ? "progress-danger" : pct >= 75 ? "progress-warn" : "progress-ok";
-                    const isActive = activeId === a.id;
-                    let statusBadge = `<span class="badge badge-neutral">${esc(a.last_status || "未检测")}</span>`;
-                    if (a.last_status === "Running") {
-                      statusBadge = `<span class="badge badge-green">Running</span>`;
-                    } else if (a.last_status === "Stopped" && a.last_stopped_mode === "StopCharging") {
-                      statusBadge = `<span class="badge badge-blue">节省停机</span>`;
-                    } else if (a.last_error) {
-                      statusBadge = `<span class="badge badge-red" title="${esc(a.last_error)}">异常</span>`;
-                    }
-                    return `
-                    <tr class="${isActive ? "is-active-row" : ""}">
-                      <td>
-                        <div><strong>#${a.priority} ${esc(a.label)}</strong> ${
-                          isActive ? '<span class="badge badge-green">当前活动</span>' : ""
-                        } ${!a.enabled ? '<span class="badge badge-neutral">已禁用</span>' : ""}</div>
-                        <div class="muted">AK: ${esc(a.access_key_id)}</div>
-                      </td>
-                      <td>
-                        <div><code>${esc(a.instance_id)}</code></div>
-                        <div class="muted">${esc(a.region_id)}</div>
-                      </td>
-                      <td>
-                        <div>${statusBadge}</div>
-                        <div class="muted">${esc(a.last_public_ip || "-")}</div>
-                      </td>
-                      <td>
-                        <div><strong>${a.last_traffic_gb != null ? Number(a.last_traffic_gb).toFixed(2) : "-"}</strong> / ${th} GiB</div>
-                        <div class="progress-bar"><div class="progress-fill ${fillCls}" style="width:${pct}%"></div></div>
-                      </td>
-                      <td><div class="rule-pills">${renderScheduleSummary(a, g)}</div></td>
-                      <td>
-                        <div class="btn-group">
-                          <button class="btn btn-secondary btn-xs" data-act="pin" data-gid="${g.id}" data-aid="${a.id}">切到此号</button>
-                          <button class="btn btn-secondary btn-xs" data-act="test-acc" data-aid="${a.id}">测试</button>
-                          <button class="btn btn-secondary btn-xs" data-act="edit-acc" data-gid="${g.id}" data-aid="${a.id}">编辑</button>
-                          <button class="btn btn-danger-outline btn-xs" data-act="del-acc" data-aid="${a.id}">删</button>
-                        </div>
-                      </td>
-                    </tr>`;
-                  })
-                  .join("")}
-              </tbody>
-            </table></div>`
-          : `<div style="padding:18px;" class="muted">该轮换组暂无账号，点击右上角「+ 添加账号」开始配置。</div>`;
+        const rowsHtml = g.accounts.length
+          ? `<div class="account-rows">${g.accounts
+              .map((a) => {
+                const th = a.traffic_threshold_gb ?? g.default_traffic_threshold_gb;
+                const used = a.last_traffic_gb ?? 0;
+                const pct = th > 0 ? Math.min(100, (used / th) * 100) : 0;
+                const barCls = pct >= 95 ? "danger" : pct >= 75 ? "warn" : "ok";
+                let dotCls = "dot-muted";
+                let statusText = a.last_status || "—";
+                if (a.last_error) {
+                  dotCls = "dot-red";
+                  statusText = "异常";
+                } else if (a.last_status === "Running") {
+                  dotCls = "dot-green";
+                  statusText = "运行中";
+                } else if (a.last_status === "Stopped" && a.last_stopped_mode === "StopCharging") {
+                  dotCls = "dot-muted";
+                  statusText = "节省停机";
+                }
+
+                return `
+                <div class="account-row ${!a.enabled ? "is-disabled" : ""}" data-testid="account-row-${a.id}">
+                  <div class="acc-primary">
+                    <span class="dot ${dotCls}" title="${esc(statusText)}"></span>
+                    <span class="acc-label">${esc(a.label)}</span>
+                    <span class="acc-prio">#${a.priority}</span>
+                  </div>
+                  <div class="acc-cell">
+                    <span class="acc-cell-main mono">${esc(a.instance_id)}</span>
+                    <span class="acc-cell-sub mono">${esc(a.region_id)}</span>
+                  </div>
+                  <div class="acc-cell">
+                    <span class="acc-cell-main mono">${esc(a.last_public_ip || "—")}</span>
+                    <span class="acc-cell-sub">${esc(statusText)}</span>
+                  </div>
+                  <div class="acc-cell">
+                    <div class="traffic-line">
+                      <span>${a.last_traffic_gb != null ? Number(a.last_traffic_gb).toFixed(1) : "—"} / ${th} GiB</span>
+                    </div>
+                    <div class="traffic-bar"><div class="traffic-fill ${barCls}" style="width:${pct}%"></div></div>
+                    <span class="acc-cell-sub mono">${esc(formatSchedule(a, g))}</span>
+                  </div>
+                  <div class="row-actions">
+                    <button class="btn btn-ghost btn-xs" data-act="pin" data-gid="${g.id}" data-aid="${a.id}">切换</button>
+                    <button class="btn btn-ghost btn-xs" data-act="edit-acc" data-gid="${g.id}" data-aid="${a.id}">编辑</button>
+                    <details class="menu">
+                      <summary class="btn btn-ghost btn-icon" aria-label="更多操作">···</summary>
+                      <div class="menu-list">
+                        <button class="menu-item" data-act="test-acc" data-aid="${a.id}">测试连接</button>
+                        <div class="menu-sep"></div>
+                        <button class="menu-item text-danger" data-act="del-acc" data-aid="${a.id}">删除账号</button>
+                      </div>
+                    </details>
+                  </div>
+                </div>`;
+              })
+              .join("")}</div>`
+          : `<div class="empty-block" style="border:none;">暂无账号</div>`;
 
         return `
-        <div class="group-card">
-          <div class="group-header">
-            <div>
-              <div class="group-title-row">
-                <h3 class="group-title">${esc(g.name)}</h3>
-                <span class="badge ${g.enabled ? "badge-blue" : "badge-neutral"}">${g.enabled ? "已启用" : "已暂停"}</span>
-                ${renderModeBadge(rs.mode)}
-                <span class="badge badge-neutral">${schedBadge}</span>
-                ${g.is_running_check ? '<span class="badge badge-warn">巡检执行中...</span>' : ""}
-              </div>
-              <div class="group-meta">
-                <span>时区: ${esc(g.timezone)}</span>
-                <span>默认阈值: ${g.default_traffic_threshold_gb} GiB</span>
-                <span>DDNS: ${g.cloudflare_enabled ? esc(g.cloudflare_record_name) : "未启用"}</span>
-                <span>活动 IP: ${esc(rs.active_ip || "-")}</span>
-                <span>上次巡检: ${esc(rs.last_run_at || "尚未运行")}</span>
-              </div>
+        <article class="group-block" data-testid="group-${g.id}">
+          <header class="group-head">
+            <div class="group-identity">
+              <span class="dot ${groupDotClass(g)}"></span>
+              <h2 class="group-name">${esc(g.name)}</h2>
+              ${groupAlertTag(g)}
+              ${metaParts.length ? `<span class="group-sub">${esc(metaParts.join(" · "))}</span>` : ""}
             </div>
-            <div class="btn-group">
-              <button class="btn btn-primary btn-xs" data-act="run-group" data-gid="${g.id}">立即巡检</button>
-              <button class="btn btn-secondary btn-xs" data-act="add-acc" data-gid="${g.id}">+ 添加账号</button>
-              <button class="btn btn-secondary btn-xs" data-act="auto-split" data-gid="${g.id}">均分 24h</button>
-              <button class="btn btn-secondary btn-xs" data-act="edit-group" data-gid="${g.id}">编辑组</button>
-              ${g.cloudflare_enabled ? `<button class="btn btn-secondary btn-xs" data-act="test-cf" data-gid="${g.id}">测 CF</button>` : ""}
-              <button class="btn btn-secondary btn-xs" data-act="test-tg" data-gid="${g.id}">测 TG</button>
-              <button class="btn btn-danger-outline btn-xs" data-act="del-group" data-gid="${g.id}">删除</button>
+            <div class="actions">
+              <button class="btn btn-ghost btn-sm" data-act="run-group" data-gid="${g.id}">巡检</button>
+              <button class="btn btn-secondary btn-sm" data-act="add-acc" data-gid="${g.id}">+ 账号</button>
+              <details class="menu">
+                <summary class="btn btn-ghost btn-icon" aria-label="轮换组操作">···</summary>
+                <div class="menu-list">
+                  <button class="menu-item" data-act="edit-group" data-gid="${g.id}">编辑轮换组</button>
+                  <button class="menu-item" data-act="auto-split" data-gid="${g.id}">均分 24 小时</button>
+                  ${g.cloudflare_enabled ? `<button class="menu-item" data-act="test-cf" data-gid="${g.id}">测试 Cloudflare</button>` : ""}
+                  <button class="menu-item" data-act="test-tg" data-gid="${g.id}">测试 Telegram</button>
+                  <div class="menu-sep"></div>
+                  <button class="menu-item text-danger" data-act="del-group" data-gid="${g.id}">删除轮换组</button>
+                </div>
+              </details>
             </div>
-          </div>
+          </header>
           ${
-            pinnedAcc
-              ? `<div class="manual-banner">
-                  <span>当前已手动锁定活动账号为：<strong>${esc(pinnedAcc.label)}</strong>（不受自动排班切换，但超限仍会自动故障转移）</span>
-                  <button class="btn btn-secondary btn-xs" data-act="unpin" data-gid="${g.id}">恢复自动轮换</button>
+            pinned
+              ? `<div class="pin-bar">
+                  <span>已锁定：<strong>${esc(pinned.label)}</strong></span>
+                  <button class="btn btn-ghost btn-xs" data-act="unpin" data-gid="${g.id}">恢复自动</button>
                 </div>`
               : ""
           }
-          ${accountsHtml}
-        </div>`;
+          ${rowsHtml}
+        </article>`;
       })
       .join("");
   }
 
-  // Group card delegated actions
   $("groups-container").addEventListener("click", async (e) => {
     const btn = e.target.closest("button[data-act]");
     if (!btn) return;
+    closeAllMenus(null);
     const act = btn.dataset.act;
     const gid = Number(btn.dataset.gid);
     const aid = Number(btn.dataset.aid);
@@ -375,13 +377,12 @@
         const a = g?.accounts.find((x) => x.id === aid);
         if (a) openAccountModal(gid, a);
       } else if (act === "del-acc") {
-        if (!confirm("确定删除该账号吗？")) return;
+        if (!confirm("删除该账号？")) return;
         await api(`/api/accounts/${aid}`, { method: "DELETE" });
-        toast("账号已删除", "ok");
+        toast("已删除", "ok");
         loadOverview();
       } else if (act === "test-acc") {
-        btn.disabled = true;
-        toast("正在连接阿里云查询 CDT 与 ECS 状态...", "info");
+        toast("正在测试连接...", "info");
         const res = await api(`/api/accounts/${aid}/test`, { method: "POST" });
         toast(res.detail, res.ok ? "ok" : "err");
         loadOverview(true);
@@ -390,7 +391,7 @@
           method: "POST",
           body: JSON.stringify({ account_id: aid, run_immediately: true }),
         });
-        toast("已手动锁定该账号并触发切换", "ok");
+        toast("已切换并锁定", "ok");
         loadOverview();
       } else if (act === "unpin") {
         await api(`/api/groups/${gid}/pin`, {
@@ -400,17 +401,16 @@
         toast("已恢复自动轮换", "ok");
         loadOverview();
       } else if (act === "auto-split") {
-        if (!confirm("将把组内所有启用账号按 24 小时均匀分配每日时段，确定继续？")) return;
         await api(`/api/groups/${gid}/auto-split`, { method: "POST" });
-        toast("已按 24 小时均分所有启用账号的时段", "ok");
+        toast("已均分 24 小时时段", "ok");
         loadOverview();
       } else if (act === "edit-group") {
         const g = state.overview.groups.find((x) => x.id === gid);
         if (g) openGroupModal(g);
       } else if (act === "del-group") {
-        if (!confirm("确定删除整个轮换组及其下所有账号？此操作不可撤销。")) return;
+        if (!confirm("删除该轮换组及下属账号？")) return;
         await api(`/api/groups/${gid}`, { method: "DELETE" });
-        toast("轮换组已删除", "ok");
+        toast("已删除", "ok");
         loadOverview();
       } else if (act === "test-cf") {
         const res = await api(`/api/groups/${gid}/test-cloudflare`, { method: "POST" });
@@ -421,29 +421,20 @@
       }
     } catch (err) {
       toast(err.message, "err");
-    } finally {
-      btn.disabled = false;
     }
   });
 
-  // ---------- Modals Helper ----------
+  // ---------- Modals ----------
   function openModal(id) { $(id).classList.remove("hidden"); }
   function closeModal(id) { $(id).classList.add("hidden"); }
 
-  document.addEventListener("click", (e) => {
-    const closeId = e.target.dataset?.close;
-    if (closeId) closeModal(closeId);
-  });
-
-  // Group Modal
-  function syncGroupModeFields() {
-    const isRR = $("grp-schedule-mode").value === "round_robin_days";
-    document.querySelectorAll(".grp-rr-only").forEach((el) => el.classList.toggle("hidden", !isRR));
+  function syncRRFields() {
+    $("grp-rr-row").classList.toggle("hidden", $("grp-schedule-mode").value !== "round_robin_days");
   }
-  $("grp-schedule-mode").addEventListener("change", syncGroupModeFields);
+  $("grp-schedule-mode").addEventListener("change", syncRRFields);
 
   function openGroupModal(group) {
-    $("modal-group-title").textContent = group ? `编辑轮换组：${group.name}` : "新建轮换组";
+    $("modal-group-title").textContent = group ? group.name : "新建轮换组";
     $("grp-id").value = group ? group.id : "";
     $("grp-name").value = group ? group.name : "";
     $("grp-timezone").value = group ? group.timezone : "Asia/Shanghai";
@@ -459,21 +450,18 @@
     $("grp-hc-port").value = group ? group.healthcheck_port : 0;
 
     $("grp-cf-enabled").checked = group ? group.cloudflare_enabled : false;
+    $("grp-cf-disclosure").open = !!(group && group.cloudflare_enabled);
     $("grp-cf-token").value = "";
-    $("grp-cf-token-hint").textContent = group?.has_cloudflare_api_token
-      ? `(已配置: ${group.cloudflare_api_token_masked})`
-      : "";
+    $("grp-cf-token-hint").textContent = group?.has_cloudflare_api_token ? group.cloudflare_api_token_masked : "";
     $("grp-cf-zone").value = group ? group.cloudflare_zone_id : "";
     $("grp-cf-record").value = group ? group.cloudflare_record_id : "";
     $("grp-cf-name").value = group ? group.cloudflare_record_name : "";
 
     $("grp-tg-token").value = "";
-    $("grp-tg-token-hint").textContent = group?.has_telegram_bot_token
-      ? `(已配置: ${group.telegram_bot_token_masked})`
-      : "";
+    $("grp-tg-token-hint").textContent = group?.has_telegram_bot_token ? group.telegram_bot_token_masked : "";
     $("grp-tg-chat").value = group ? group.telegram_chat_id : "";
 
-    syncGroupModeFields();
+    syncRRFields();
     openModal("modal-group");
   }
 
@@ -516,7 +504,7 @@
         method: id ? "PUT" : "POST",
         body: JSON.stringify(payload),
       });
-      toast(id ? "轮换组已更新" : "轮换组创建成功", "ok");
+      toast("已保存", "ok");
       closeModal("modal-group");
       loadOverview();
     } catch (err) {
@@ -524,61 +512,31 @@
     }
   });
 
-  // Account Modal & Dynamic Schedule Rows
+  // Account Modal
   function addScheduleRow(rule = {}) {
-    const wrap = $("schedule-rows");
     const row = document.createElement("div");
     row.className = "sched-row";
-    const selectedDays = new Set(
-      String(rule.weekdays || "1,2,3,4,5,6,7")
-        .split(",")
-        .map((x) => x.trim())
-    );
-    const dayLabels = [
-      ["1", "周一"], ["2", "周二"], ["3", "周三"], ["4", "周四"],
-      ["5", "周五"], ["6", "周六"], ["7", "周日"],
-    ];
+    const selected = new Set(String(rule.weekdays || "1,2,3,4,5,6,7").split(",").map((x) => x.trim()));
+    const days = [["1","一"],["2","二"],["3","三"],["4","四"],["5","五"],["6","六"],["7","日"]];
     row.innerHTML = `
-      <div class="form-row">
-        <div class="field">
-          <label>规则名称</label>
-          <input type="text" class="sc-name" value="${esc(rule.name || "")}" placeholder="如：白班 / 夜班" />
-        </div>
-        <div class="field">
-          <label>开始 (HH:MM)</label>
-          <input type="text" class="sc-start" value="${esc(rule.start_time || "00:00")}" placeholder="00:00" />
-        </div>
-        <div class="field">
-          <label>结束 (HH:MM / 24:00)</label>
-          <input type="text" class="sc-end" value="${esc(rule.end_time || "12:00")}" placeholder="12:00" />
-        </div>
-        <div class="field">
-          <label>每月日期 (* / odd / even / 1-15)</label>
-          <input type="text" class="sc-dom" value="${esc(rule.days_of_month || "*")}" placeholder="*" />
-        </div>
-        <div style="display:flex;align-items:flex-end;">
-          <button type="button" class="btn btn-danger-outline btn-xs sc-remove">移除</button>
-        </div>
+      <div class="sched-grid">
+        <div class="field"><label>名称</label><input type="text" class="sc-name" value="${esc(rule.name || "")}" /></div>
+        <div class="field"><label>开始</label><input type="text" class="sc-start mono" value="${esc(rule.start_time || "00:00")}" /></div>
+        <div class="field"><label>结束</label><input type="text" class="sc-end mono" value="${esc(rule.end_time || "12:00")}" /></div>
+        <div class="field"><label>日期</label><input type="text" class="sc-dom mono" value="${esc(rule.days_of_month || "*")}" /></div>
+        <button type="button" class="btn btn-ghost btn-icon sc-remove" aria-label="删除时段">&times;</button>
       </div>
-      <div class="weekday-picker">
-        ${dayLabels
-          .map(
-            ([val, text]) => `
-          <label class="weekday-chip">
-            <input type="checkbox" class="sc-wd" value="${val}" ${selectedDays.has(val) ? "checked" : ""} />
-            <span>${text}</span>
-          </label>`
-          )
-          .join("")}
+      <div class="weekday-strip">
+        ${days.map(([v, t]) => `<label class="day-btn"><input type="checkbox" class="sc-wd" value="${v}" ${selected.has(v) ? "checked" : ""}/><span>周${t}</span></label>`).join("")}
       </div>`;
     row.querySelector(".sc-remove").addEventListener("click", () => row.remove());
-    wrap.appendChild(row);
+    $("schedule-rows").appendChild(row);
   }
 
   $("btn-add-schedule-row").addEventListener("click", () => addScheduleRow());
 
   function openAccountModal(groupId, account) {
-    $("modal-account-title").textContent = account ? `编辑账号：${account.label}` : "添加账号";
+    $("modal-account-title").textContent = account ? account.label : "添加账号";
     $("acc-id").value = account ? account.id : "";
     $("acc-group-id").value = groupId;
     $("acc-label").value = account ? account.label : "";
@@ -588,15 +546,15 @@
     $("acc-ak").value = account ? account.access_key_id : "";
     $("acc-sk").value = "";
     $("acc-sk").required = !account;
-    $("acc-sk-hint").textContent = account?.has_access_key_secret
-      ? `(已加密保存: ${account.access_key_secret_masked})`
-      : "*";
+    $("acc-sk-hint").textContent = account?.has_access_key_secret ? account.access_key_secret_masked : "";
     $("acc-region").value = account ? account.region_id : "cn-hongkong";
     $("acc-instance").value = account ? account.instance_id : "";
     $("acc-threshold").value = account?.traffic_threshold_gb ?? "";
 
     $("schedule-rows").innerHTML = "";
-    const rules = account?.schedules?.length ? account.schedules : [{ start_time: "00:00", end_time: "12:00", weekdays: "1,2,3,4,5,6,7", days_of_month: "*" }];
+    const rules = account?.schedules?.length
+      ? account.schedules
+      : [{ start_time: "00:00", end_time: "12:00", weekdays: "1,2,3,4,5,6,7", days_of_month: "*" }];
     rules.forEach((r) => addScheduleRow(r));
     openModal("modal-account");
   }
@@ -637,7 +595,7 @@
         method: id ? "PUT" : "POST",
         body: JSON.stringify(payload),
       });
-      toast(id ? "账号已更新" : "账号添加成功", "ok");
+      toast("已保存", "ok");
       closeModal("modal-account");
       loadOverview();
     } catch (err) {
@@ -645,7 +603,6 @@
     }
   });
 
-  // Import Legacy .env
   $("import-form").addEventListener("submit", async (e) => {
     e.preventDefault();
     try {
@@ -656,7 +613,7 @@
           env_text: $("imp-env-text").value,
         }),
       });
-      toast("旧版 .env 导入成功！", "ok");
+      toast("导入完成", "ok");
       closeModal("modal-import");
       loadOverview();
     } catch (err) {
@@ -665,120 +622,115 @@
   });
 
   // ---------- Logs & Events ----------
-  function switchLogSubtab(which) {
-    state.activeLogSubtab = which;
-    $("events-view").classList.toggle("hidden", which !== "events");
-    $("rawlogs-view").classList.toggle("hidden", which !== "rawlogs");
-    $("subtab-events-btn").className = `btn btn-sm ${which === "events" ? "btn-primary" : "btn-secondary"}`;
-    $("subtab-rawlogs-btn").className = `btn btn-sm ${which === "rawlogs" ? "btn-primary" : "btn-secondary"}`;
-    if (which === "events") loadEvents();
-    else loadRawLogs();
+  function setLogMode(mode) {
+    state.logMode = mode;
+    const isRaw = mode === "raw";
+    $("subtab-events-btn").classList.toggle("active", !isRaw);
+    $("subtab-rawlogs-btn").classList.toggle("active", isRaw);
+    $("subtab-events-btn").setAttribute("aria-selected", String(!isRaw));
+    $("subtab-rawlogs-btn").setAttribute("aria-selected", String(isRaw));
+    $("events-view").classList.toggle("hidden", isRaw);
+    $("rawlogs-view").classList.toggle("hidden", !isRaw);
+    $("log-search-input").classList.toggle("hidden", !isRaw);
+    $("btn-download-log").classList.toggle("hidden", !isRaw);
+    loadLogsView();
   }
 
-  $("subtab-events-btn").addEventListener("click", () => switchLogSubtab("events"));
-  $("subtab-rawlogs-btn").addEventListener("click", () => switchLogSubtab("rawlogs"));
+  $("subtab-events-btn").addEventListener("click", () => setLogMode("events"));
+  $("subtab-rawlogs-btn").addEventListener("click", () => setLogMode("raw"));
+  $("log-level-select").addEventListener("change", loadLogsView);
+  $("btn-refresh-logs-view").addEventListener("click", loadLogsView);
+  $("log-search-input").addEventListener("keydown", (e) => {
+    if (e.key === "Enter") loadLogsView();
+  });
 
-  async function loadEvents() {
+  async function loadLogsView() {
+    const level = $("log-level-select").value;
     try {
-      const level = $("event-level-filter").value;
-      const events = await api(`/api/events?level=${encodeURIComponent(level)}&limit=100`);
-      const list = $("events-list");
-      if (!events.length) {
-        list.innerHTML = `<div class="muted" style="padding:18px;text-align:center;">暂无事件记录</div>`;
-        return;
+      if (state.logMode === "events") {
+        const events = await api(`/api/events?level=${encodeURIComponent(level)}&limit=100`);
+        const box = $("events-list");
+        if (!events.length) {
+          box.innerHTML = `<div class="empty-block" style="border:none;">暂无事件</div>`;
+          return;
+        }
+        box.innerHTML = events
+          .map((ev) => {
+            const dot = ev.level === "ERROR" ? "dot-red" : ev.level === "WARNING" ? "dot-amber" : "dot-green";
+            return `
+            <div class="event-row">
+              <div class="event-top">
+                <span class="dot ${dot}"></span>
+                <span class="event-summary">${esc(ev.summary)}</span>
+                <span class="event-group">${esc(ev.group_name || "")}</span>
+                <span class="event-time">${esc(formatTimeShort(ev.created_at))}</span>
+              </div>
+              ${ev.detail ? `<div class="event-detail">${esc(ev.detail)}</div>` : ""}
+            </div>`;
+          })
+          .join("");
+      } else {
+        const q = $("log-search-input").value.trim();
+        const data = await api(
+          `/api/logs?level=${encodeURIComponent(level)}&search=${encodeURIComponent(q)}&limit=400`
+        );
+        const maxLog = (data.stats?.max_bytes_per_file || 0) * ((data.stats?.backup_count || 0) + 1);
+        $("log-disk-badge").textContent = `${formatBytes(data.stats?.total_bytes || 0)} / ${formatBytes(maxLog)}`;
+        const lines = (data.entries || []).map((r) => `${r.ts} [${r.level}] ${r.logger}: ${r.message}`);
+        $("rawlogs-box").textContent = lines.length ? lines.join("\n") : "暂无日志";
+        $("rawlogs-box").scrollTop = $("rawlogs-box").scrollHeight;
       }
-      list.innerHTML = events
-        .map((ev) => {
-          const cls =
-            ev.level === "ERROR" ? "badge-red" : ev.level === "WARNING" ? "badge-warn" : "badge-blue";
-          return `
-          <div class="event-item">
-            <div class="event-head">
-              <span class="badge ${cls}">${esc(ev.level)}</span>
-              <span class="badge badge-neutral">${esc(ev.group_name || "系统")}</span>
-              <strong>${esc(ev.summary)}</strong>
-              <span class="muted" style="margin-left:auto;">${esc(ev.created_at)}</span>
-            </div>
-            ${ev.detail ? `<div class="event-detail">${esc(ev.detail)}</div>` : ""}
-          </div>`;
-        })
-        .join("");
     } catch (err) {
       toast(err.message, "err");
     }
   }
 
-  async function loadRawLogs() {
-    try {
-      const level = $("log-level-filter").value;
-      const search = $("log-search-input").value.trim();
-      const data = await api(
-        `/api/logs?level=${encodeURIComponent(level)}&search=${encodeURIComponent(search)}&limit=400`
-      );
-      $("log-disk-badge").textContent = `日志占用：${formatBytes(data.stats?.total_bytes || 0)} / 上限 ${formatBytes(
-        (data.stats?.max_bytes_per_file || 0) * ((data.stats?.backup_count || 0) + 1)
-      )}`;
-      const lines = (data.entries || []).map((r) => `${r.ts} [${r.level}] ${r.logger}: ${r.message}`);
-      $("rawlogs-box").textContent = lines.length ? lines.join("\n") : "（暂无匹配日志）";
-      $("rawlogs-box").scrollTop = $("rawlogs-box").scrollHeight;
-    } catch (err) {
-      toast(err.message, "err");
+  $("btn-clear-logs-view").addEventListener("click", async () => {
+    if (state.logMode === "events") {
+      if (!confirm("清空事件记录？")) return;
+      await api("/api/events", { method: "DELETE" });
+      toast("已清空", "ok");
+    } else {
+      if (!confirm("清空磁盘日志？")) return;
+      const res = await api("/api/logs", { method: "DELETE" });
+      toast(`已释放 ${formatBytes(res.freed_bytes)}`, "ok");
     }
-  }
-
-  $("event-level-filter").addEventListener("change", loadEvents);
-  $("btn-refresh-events").addEventListener("click", loadEvents);
-  $("btn-clear-events").addEventListener("click", async () => {
-    if (!confirm("确定清空所有事件历史记录？")) return;
-    await api("/api/events", { method: "DELETE" });
-    toast("事件历史已清空", "ok");
-    loadEvents();
+    loadLogsView();
   });
 
-  $("log-level-filter").addEventListener("change", loadRawLogs);
-  $("btn-refresh-logs").addEventListener("click", loadRawLogs);
-  $("btn-clear-logs").addEventListener("click", async () => {
-    if (!confirm("确定清空磁盘日志文件与轮转备份？")) return;
-    const res = await api("/api/logs", { method: "DELETE" });
-    toast(`日志已清空，释放 ${formatBytes(res.freed_bytes)}`, "ok");
-    loadRawLogs();
-  });
-
-  // ---------- Settings & Auto-Updater ----------
+  // ---------- Settings ----------
   async function loadSettings() {
     try {
       const [settings, upd] = await Promise.all([api("/api/settings"), api("/api/updater/status")]);
       $("set-tg-token").value = "";
       $("set-tg-token-hint").textContent = settings.has_global_telegram_bot_token
-        ? `(已配置: ${settings.global_telegram_bot_token_masked})`
+        ? settings.global_telegram_bot_token_masked
         : "";
       $("set-tg-chat-id").value = settings.global_telegram_chat_id || "";
       $("set-event-retention").value = settings.event_retention_count || 2000;
+      $("pwd-new-user").value = settings.admin_username || "admin";
 
       $("set-github-repo").value = settings.github_repo || "showcode1024/cdt-panel";
       $("set-update-channel").value = settings.update_channel || "release";
       $("set-update-hours").value = settings.auto_update_check_hours || 6;
       $("set-auto-update").checked = !!settings.auto_update_enabled;
-
-      renderUpdaterStatus(upd);
+      renderUpdater(upd);
     } catch (err) {
       toast(err.message, "err");
     }
   }
 
-  function renderUpdaterStatus(upd) {
-    $("upd-mode-badge").textContent = `模式: ${upd.install_mode}`;
+  function renderUpdater(upd) {
+    $("upd-mode-badge").textContent = upd.install_mode || "";
     $("upd-current").textContent = `v${upd.current_version}`;
-    $("upd-latest").textContent = upd.latest_version || "点击下方按钮检查";
-    $("upd-checked").textContent = upd.checked_at || "-";
-    const notesBox = $("upd-notes-box");
+    $("upd-latest").textContent = upd.latest_version || "—";
+    $("upd-checked").textContent = formatTimeShort(upd.checked_at) || "—";
+    const box = $("upd-notes-box");
     if (upd.release_notes || upd.last_error) {
-      notesBox.classList.remove("hidden");
-      notesBox.textContent = upd.last_error
-        ? `检查异常: ${upd.last_error}`
-        : `${upd.release_name ? upd.release_name + "\n\n" : ""}${upd.release_notes}`;
+      box.classList.remove("hidden");
+      box.textContent = upd.last_error || upd.release_notes;
     } else {
-      notesBox.classList.add("hidden");
+      box.classList.add("hidden");
     }
   }
 
@@ -787,10 +739,10 @@
     btn.disabled = true;
     try {
       const upd = await api("/api/updater/check", { method: "POST" });
-      renderUpdaterStatus(upd);
-      if (upd.last_error) toast(`检查失败: ${upd.last_error}`, "err");
-      else if (upd.has_update) toast(`发现新版本 ${upd.latest_version}！`, "ok");
-      else toast("当前已是最新版本", "ok");
+      renderUpdater(upd);
+      if (upd.last_error) toast(upd.last_error, "err");
+      else if (upd.has_update) toast(`发现 ${upd.latest_version}`, "ok");
+      else toast("已是最新", "ok");
     } catch (err) {
       toast(err.message, "err");
     } finally {
@@ -799,15 +751,13 @@
   });
 
   $("btn-apply-update").addEventListener("click", async () => {
-    if (!confirm("确定从 GitHub 拉取最新版本并自动重启 CDT Panel？")) return;
+    if (!confirm("拉取最新版本并重启？")) return;
     const btn = $("btn-apply-update");
     btn.disabled = true;
     try {
       const res = await api("/api/updater/apply", { method: "POST" });
       toast(res.message, res.ok ? "ok" : "err");
-      if (res.ok && res.restarting) {
-        setTimeout(() => location.reload(), 4500);
-      }
+      if (res.ok && res.restarting) setTimeout(() => location.reload(), 4500);
     } catch (err) {
       toast(err.message, "err");
     } finally {
@@ -827,7 +777,7 @@
           auto_update_enabled: $("set-auto-update").checked,
         }),
       });
-      toast("更新策略已保存", "ok");
+      toast("已保存", "ok");
       loadSettings();
     } catch (err) {
       toast(err.message, "err");
@@ -844,7 +794,7 @@
     if (tok) payload.global_telegram_bot_token = tok;
     try {
       await api("/api/settings", { method: "PUT", body: JSON.stringify(payload) });
-      toast("全局通知配置已保存", "ok");
+      toast("已保存", "ok");
       loadSettings();
     } catch (err) {
       toast(err.message, "err");
@@ -863,7 +813,7 @@
   $("password-form").addEventListener("submit", async (e) => {
     e.preventDefault();
     try {
-      const res = await api("/api/auth/change-password", {
+      await api("/api/auth/change-password", {
         method: "POST",
         body: JSON.stringify({
           current_password: $("pwd-current").value,
@@ -873,8 +823,7 @@
       });
       $("pwd-current").value = "";
       $("pwd-new-pass").value = "";
-      $("nav-user").textContent = res.username;
-      toast("管理员账号密码已更新", "ok");
+      toast("密码已更新", "ok");
     } catch (err) {
       toast(err.message, "err");
     }
