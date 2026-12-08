@@ -89,6 +89,107 @@
     return String(iso).replace("T", " ").slice(5, 16);
   }
 
+  function formatApiError(data, status) {
+    if (Array.isArray(data?.detail)) {
+      const parts = data.detail
+        .map((item) => {
+          if (typeof item === "string") return item;
+          const msg = item?.msg || JSON.stringify(item);
+          const loc = Array.isArray(item?.loc)
+            ? item.loc.filter((p) => !["body", "query", "path", "header", "cookie"].includes(p))
+            : [];
+          const field = [...loc].reverse().find((p) => typeof p === "string" && p.trim());
+          return field ? `${field}: ${msg}` : msg;
+        })
+        .filter(Boolean);
+      if (parts.length) return parts.join("；");
+    }
+    if (typeof data?.detail === "string" && data.detail.trim()) return data.detail;
+    if (typeof data?.message === "string" && data.message.trim()) return data.message;
+    return `HTTP ${status}`;
+  }
+
+  function expandWeekdays(spec) {
+    const all = () => new Set(["1", "2", "3", "4", "5", "6", "7"]);
+    const raw = String(spec ?? "").trim();
+    if (!raw || raw === "*") return all();
+    const out = new Set();
+    for (const token of raw.split(",")) {
+      const part = token.trim();
+      if (!part) continue;
+      if (part === "*") return all();
+      const range = part.match(/^([1-7])\s*-\s*([1-7])$/);
+      if (range) {
+        const start = Number(range[1]);
+        const end = Number(range[2]);
+        if (start <= end) {
+          for (let d = start; d <= end; d++) out.add(String(d));
+        } else {
+          for (let d = start; d <= 7; d++) out.add(String(d));
+          for (let d = 1; d <= end; d++) out.add(String(d));
+        }
+      } else if (/^[1-7]$/.test(part)) {
+        out.add(part);
+      }
+    }
+    return out.size ? out : all();
+  }
+
+  function bindClearableToken(inputId, hintId, btnId) {
+    const input = $(inputId);
+    const hint = $(hintId);
+    const btn = $(btnId);
+    if (!input || !hint || !btn) return;
+
+    const resetClear = () => {
+      delete input.dataset.clear;
+      hint.textContent = input.dataset.savedHint || "";
+      hint.classList.remove("text-danger");
+      btn.textContent = "清空";
+      btn.classList.remove("is-undo");
+    };
+
+    btn.addEventListener("click", (e) => {
+      e.preventDefault();
+      if (input.dataset.clear === "1") {
+        resetClear();
+      } else {
+        input.dataset.clear = "1";
+        input.value = "";
+        hint.textContent = "保存后将清空";
+        hint.classList.add("text-danger");
+        btn.textContent = "撤销";
+        btn.classList.add("is-undo");
+      }
+    });
+
+    input.addEventListener("input", () => {
+      if (input.dataset.clear === "1") resetClear();
+    });
+  }
+
+  function setTokenFieldState(inputId, hintId, btnId, hasToken, masked) {
+    const input = $(inputId);
+    const hint = $(hintId);
+    const btn = $(btnId);
+    if (!input || !hint) return;
+    input.value = "";
+    delete input.dataset.clear;
+    const savedHint = hasToken ? masked || "已配置" : "";
+    input.dataset.savedHint = savedHint;
+    hint.textContent = savedHint;
+    hint.classList.remove("text-danger");
+    if (btn) {
+      btn.textContent = "清空";
+      btn.classList.remove("is-undo");
+      btn.classList.toggle("hidden", !hasToken);
+    }
+  }
+
+  bindClearableToken("grp-cf-token", "grp-cf-token-hint", "btn-clear-cf-token");
+  bindClearableToken("grp-tg-token", "grp-tg-token-hint", "btn-clear-tg-token");
+  bindClearableToken("set-tg-token", "set-tg-token-hint", "btn-clear-global-tg-token");
+
   async function api(url, opts = {}) {
     const headers = Object.assign({ "Content-Type": "application/json" }, opts.headers || {});
     const res = await fetch(url, { ...opts, headers, credentials: "same-origin" });
@@ -103,7 +204,7 @@
     } catch {
       data = { detail: text };
     }
-    if (!res.ok) throw new Error(data.detail || data.message || `HTTP ${res.status}`);
+    if (!res.ok) throw new Error(formatApiError(data, res.status));
     return data;
   }
 
@@ -140,6 +241,17 @@
     const submitLabel = $("auth-submit-label");
     if (submitLabel) submitLabel.textContent = needsSetup ? "创建管理员" : "登录";
     else $("auth-submit-btn").textContent = needsSetup ? "创建管理员" : "登录";
+    const pwdInput = $("auth-password");
+    const confirmInput = $("auth-password-confirm");
+    if (needsSetup) {
+      pwdInput.setAttribute("minlength", "6");
+      confirmInput.setAttribute("minlength", "6");
+    } else {
+      pwdInput.removeAttribute("minlength");
+      confirmInput.removeAttribute("minlength");
+    }
+    confirmInput.value = "";
+    confirmInput.required = !!needsSetup;
     $("auth-form").dataset.mode = needsSetup ? "setup" : "login";
   }
 
@@ -163,7 +275,7 @@
     if (!state.pollTimer) {
       state.pollTimer = setInterval(() => {
         if (state.activeTab === "groups") loadOverview(true);
-        else if (state.activeTab === "logs") loadLogsView();
+        else if (state.activeTab === "logs") loadLogsView(true);
       }, 15000);
     }
   }
@@ -191,8 +303,12 @@
   });
 
   $("btn-logout").addEventListener("click", async () => {
-    await api("/api/auth/logout", { method: "POST" });
-    showAuth(false);
+    try {
+      await api("/api/auth/logout", { method: "POST" });
+      showAuth(false);
+    } catch (err) {
+      toast(err.message, "err");
+    }
   });
 
   // ---------- Tabs ----------
@@ -237,7 +353,8 @@
     const dayMap = { 1: "一", 2: "二", 3: "三", 4: "四", 5: "五", 6: "六", 7: "日" };
     return rules
       .map((r) => {
-        const w = (r.weekdays || "1,2,3,4,5,6,7").split(",").map((x) => x.trim()).filter(Boolean);
+        const wSet = expandWeekdays(r.weekdays);
+        const w = ["1", "2", "3", "4", "5", "6", "7"].filter((d) => wSet.has(d));
         const wStr = w.length > 0 && w.length < 7 ? ` 周${w.map((x) => dayMap[x] || x).join("")}` : "";
         const dom = r.days_of_month && r.days_of_month !== "*" ? ` ${r.days_of_month}` : "";
         return `${r.start_time}–${r.end_time}${wStr}${dom}`;
@@ -365,11 +482,12 @@
                         <span class="acc-prio">#${a.priority}</span>
                       </div>
                       <span class="acc-sub-mono mono">${esc(a.instance_id)} · ${esc(a.region_id)}</span>
+                      ${a.last_error ? `<span class="acc-error-text" title="${esc(a.last_error)}">${esc(a.last_error)}</span>` : ""}
                     </div>
                   </div>
                   <div class="acc-net">
                     <span class="acc-ip mono">${esc(a.last_public_ip || "—")}</span>
-                    <span class="status-pill ${pillCls}">${pillDot}${esc(statusText)}</span>
+                    <span class="status-pill ${pillCls}" title="${a.last_error ? esc(a.last_error) : ""}">${pillDot}${esc(statusText)}</span>
                   </div>
                   <div class="acc-traffic">
                     <div class="traffic-line">
@@ -379,7 +497,7 @@
                     <div class="traffic-bar"><div class="traffic-fill ${barCls}" style="width:${pct}%"></div></div>
                   </div>
                   <div class="row-actions">
-                    <button class="btn btn-tint-blue btn-pill btn-xs" data-act="pin" data-gid="${g.id}" data-aid="${a.id}">切换</button>
+                    <button class="btn btn-tint-blue btn-pill btn-xs" data-act="pin" data-gid="${g.id}" data-aid="${a.id}" ${!a.enabled ? 'disabled title="请先启用该账号"' : ""}>切换</button>
                     <button class="btn btn-soft btn-pill btn-xs" data-act="edit-acc" data-gid="${g.id}" data-aid="${a.id}">编辑</button>
                     <details class="menu">
                       <summary class="icon-pill icon-pill-xs" aria-label="更多操作">${ICONS.dots}</summary>
@@ -468,18 +586,18 @@
         toast(res.detail, res.ok ? "ok" : "err");
         loadOverview(true);
       } else if (act === "pin") {
-        await api(`/api/groups/${gid}/pin`, {
+        const res = await api(`/api/groups/${gid}/pin`, {
           method: "POST",
           body: JSON.stringify({ account_id: aid, run_immediately: true }),
         });
-        toast("已切换并锁定", "ok");
+        toast(res.message || "已切换并锁定", res.triggered === false ? "info" : "ok");
         loadOverview();
       } else if (act === "unpin") {
-        await api(`/api/groups/${gid}/pin`, {
+        const res = await api(`/api/groups/${gid}/pin`, {
           method: "POST",
           body: JSON.stringify({ account_id: null, run_immediately: true }),
         });
-        toast("已恢复自动轮换", "ok");
+        toast(res.message || "已恢复自动轮换", res.triggered === false ? "info" : "ok");
         loadOverview();
       } else if (act === "auto-split") {
         await api(`/api/groups/${gid}/auto-split`, { method: "POST" });
@@ -531,14 +649,24 @@
 
     $("grp-cf-enabled").checked = group ? group.cloudflare_enabled : false;
     $("grp-cf-disclosure").open = !!(group && group.cloudflare_enabled);
-    $("grp-cf-token").value = "";
-    $("grp-cf-token-hint").textContent = group?.has_cloudflare_api_token ? group.cloudflare_api_token_masked : "";
+    setTokenFieldState(
+      "grp-cf-token",
+      "grp-cf-token-hint",
+      "btn-clear-cf-token",
+      Boolean(group?.has_cloudflare_api_token),
+      group?.cloudflare_api_token_masked
+    );
     $("grp-cf-zone").value = group ? group.cloudflare_zone_id : "";
     $("grp-cf-record").value = group ? group.cloudflare_record_id : "";
     $("grp-cf-name").value = group ? group.cloudflare_record_name : "";
 
-    $("grp-tg-token").value = "";
-    $("grp-tg-token-hint").textContent = group?.has_telegram_bot_token ? group.telegram_bot_token_masked : "";
+    setTokenFieldState(
+      "grp-tg-token",
+      "grp-tg-token-hint",
+      "btn-clear-tg-token",
+      Boolean(group?.has_telegram_bot_token),
+      group?.telegram_bot_token_masked
+    );
     $("grp-tg-chat").value = group ? group.telegram_chat_id : "";
 
     syncRRFields();
@@ -551,6 +679,18 @@
     $("imp-env-text").value = "";
     openModal("modal-import");
   });
+
+  $("group-form").addEventListener(
+    "invalid",
+    (e) => {
+      let el = e.target.closest("details");
+      while (el) {
+        el.open = true;
+        el = el.parentElement?.closest("details");
+      }
+    },
+    true
+  );
 
   $("group-form").addEventListener("submit", async (e) => {
     e.preventDefault();
@@ -573,10 +713,15 @@
       cloudflare_record_name: $("grp-cf-name").value.trim(),
       telegram_chat_id: $("grp-tg-chat").value.trim(),
     };
-    const cfToken = $("grp-cf-token").value.trim();
-    if (cfToken || !id) payload.cloudflare_api_token = cfToken;
-    const tgToken = $("grp-tg-token").value.trim();
-    if (tgToken || !id) payload.telegram_bot_token = tgToken;
+    const cfInput = $("grp-cf-token");
+    const cfToken = cfInput.value.trim();
+    if (cfInput.dataset.clear === "1") payload.cloudflare_api_token = "";
+    else if (cfToken || !id) payload.cloudflare_api_token = cfToken;
+
+    const tgInput = $("grp-tg-token");
+    const tgToken = tgInput.value.trim();
+    if (tgInput.dataset.clear === "1") payload.telegram_bot_token = "";
+    else if (tgToken || !id) payload.telegram_bot_token = tgToken;
 
     try {
       await api(id ? `/api/groups/${id}` : "/api/groups", {
@@ -595,14 +740,14 @@
   function addScheduleRow(rule = {}) {
     const row = document.createElement("div");
     row.className = "sched-row";
-    const selected = new Set(String(rule.weekdays || "1,2,3,4,5,6,7").split(",").map((x) => x.trim()));
+    const selected = expandWeekdays(rule.weekdays);
     const days = [["1","一"],["2","二"],["3","三"],["4","四"],["5","五"],["6","六"],["7","日"]];
     row.innerHTML = `
       <div class="sched-grid">
         <div class="field"><label>名称</label><input type="text" class="sc-name" value="${esc(rule.name || "")}" /></div>
-        <div class="field"><label>开始</label><input type="text" class="sc-start mono" value="${esc(rule.start_time || "00:00")}" /></div>
-        <div class="field"><label>结束</label><input type="text" class="sc-end mono" value="${esc(rule.end_time || "12:00")}" /></div>
-        <div class="field"><label>日期</label><input type="text" class="sc-dom mono" value="${esc(rule.days_of_month || "*")}" /></div>
+        <div class="field"><label>开始</label><input type="text" class="sc-start mono" placeholder="00:00" value="${esc(rule.start_time || "00:00")}" /></div>
+        <div class="field"><label>结束</label><input type="text" class="sc-end mono" placeholder="24:00" value="${esc(rule.end_time || "12:00")}" /></div>
+        <div class="field"><label>日期</label><input type="text" class="sc-dom mono" placeholder="* / odd / even / 1-15" value="${esc(rule.days_of_month || "*")}" /></div>
         <button type="button" class="icon-pill icon-pill-sm sc-remove" aria-label="删除时段">&times;</button>
       </div>
       <div class="weekday-strip">
@@ -631,8 +776,8 @@
     $("acc-threshold").value = account?.traffic_threshold_gb ?? "";
 
     $("schedule-rows").innerHTML = "";
-    const rules = account?.schedules?.length
-      ? account.schedules
+    const rules = account
+      ? (account.schedules || [])
       : [{ start_time: "00:00", end_time: "12:00", weekdays: "1,2,3,4,5,6,7", days_of_month: "*" }];
     rules.forEach((r) => addScheduleRow(r));
     openModal("modal-account");
@@ -642,18 +787,28 @@
     e.preventDefault();
     const id = $("acc-id").value;
     const gid = $("acc-group-id").value;
+    const timeRe = /^(?:([01]?\d|2[0-3]):[0-5]\d|24:00)$/;
     const schedules = [];
-    document.querySelectorAll("#schedule-rows .sched-row").forEach((row, idx) => {
+    for (const [idx, row] of Array.from(document.querySelectorAll("#schedule-rows .sched-row")).entries()) {
+      const startInput = row.querySelector(".sc-start");
+      const endInput = row.querySelector(".sc-end");
+      const startTime = startInput.value.trim() || "00:00";
+      const endTime = endInput.value.trim() || "24:00";
+      if (!timeRe.test(startTime) || !timeRe.test(endTime)) {
+        toast("时间格式应为 HH:MM（如 08:00 或 24:00）", "err");
+        (!timeRe.test(startTime) ? startInput : endInput).focus();
+        return;
+      }
       const wds = Array.from(row.querySelectorAll(".sc-wd:checked")).map((c) => c.value);
       schedules.push({
         name: row.querySelector(".sc-name").value.trim(),
-        start_time: row.querySelector(".sc-start").value.trim() || "00:00",
-        end_time: row.querySelector(".sc-end").value.trim() || "24:00",
+        start_time: startTime,
+        end_time: endTime,
         weekdays: wds.length ? wds.join(",") : "1,2,3,4,5,6,7",
         days_of_month: row.querySelector(".sc-dom").value.trim() || "*",
         priority: idx + 1,
       });
-    });
+    }
 
     const thRaw = $("acc-threshold").value.trim();
     const payload = {
@@ -717,17 +872,35 @@
 
   $("subtab-events-btn").addEventListener("click", () => setLogMode("events"));
   $("subtab-rawlogs-btn").addEventListener("click", () => setLogMode("raw"));
-  $("log-level-select").addEventListener("change", loadLogsView);
-  $("btn-refresh-logs-view").addEventListener("click", loadLogsView);
+  $("log-level-select").addEventListener("change", () => loadLogsView(false));
+  $("btn-refresh-logs-view").addEventListener("click", () => loadLogsView(false));
   $("log-search-input").addEventListener("keydown", (e) => {
-    if (e.key === "Enter") loadLogsView();
+    if (e.key === "Enter") {
+      e.preventDefault();
+      loadLogsView(false);
+    }
   });
+  $("log-search-input").addEventListener("search", () => loadLogsView(false));
 
-  async function loadLogsView() {
+  function hasSelectionInLogs() {
+    const sel = window.getSelection?.();
+    if (!sel || !sel.toString()) return false;
+    const tabLogs = $("tab-logs");
+    if (!tabLogs) return false;
+    return Boolean(
+      (sel.anchorNode && tabLogs.contains(sel.anchorNode)) ||
+      (sel.focusNode && tabLogs.contains(sel.focusNode))
+    );
+  }
+
+  async function loadLogsView(isAutoPoll = false) {
+    const autoPoll = isAutoPoll === true;
+    if (autoPoll && hasSelectionInLogs()) return;
     const level = $("log-level-select").value;
     try {
       if (state.logMode === "events") {
         const events = await api(`/api/events?level=${encodeURIComponent(level)}&limit=100`);
+        if (autoPoll && hasSelectionInLogs()) return;
         const box = $("events-list");
         if (!events.length) {
           box.innerHTML = `<div class="empty-block">暂无事件</div>`;
@@ -759,28 +932,35 @@
         const data = await api(
           `/api/logs?level=${encodeURIComponent(level)}&search=${encodeURIComponent(q)}&limit=400`
         );
+        if (autoPoll && hasSelectionInLogs()) return;
         const maxLog = (data.stats?.max_bytes_per_file || 0) * ((data.stats?.backup_count || 0) + 1);
         $("log-disk-badge").textContent = `${formatBytes(data.stats?.total_bytes || 0)} / ${formatBytes(maxLog)}`;
+        const box = $("rawlogs-box");
+        const wasNearBottom = !autoPoll || (box.scrollHeight - box.scrollTop - box.clientHeight < 48);
         const lines = (data.entries || []).map((r) => `${r.ts} [${r.level}] ${r.logger}: ${r.message}`);
-        $("rawlogs-box").textContent = lines.length ? lines.join("\n") : "暂无日志";
-        $("rawlogs-box").scrollTop = $("rawlogs-box").scrollHeight;
+        box.textContent = lines.length ? lines.join("\n") : "暂无日志";
+        if (wasNearBottom) box.scrollTop = box.scrollHeight;
       }
     } catch (err) {
-      toast(err.message, "err");
+      if (!autoPoll) toast(err.message, "err");
     }
   }
 
   $("btn-clear-logs-view").addEventListener("click", async () => {
-    if (state.logMode === "events") {
-      if (!confirm("清空事件记录？")) return;
-      await api("/api/events", { method: "DELETE" });
-      toast("已清空", "ok");
-    } else {
-      if (!confirm("清空磁盘日志？")) return;
-      const res = await api("/api/logs", { method: "DELETE" });
-      toast(`已释放 ${formatBytes(res.freed_bytes)}`, "ok");
+    try {
+      if (state.logMode === "events") {
+        if (!confirm("清空事件记录？")) return;
+        await api("/api/events", { method: "DELETE" });
+        toast("已清空", "ok");
+      } else {
+        if (!confirm("清空磁盘日志？")) return;
+        const res = await api("/api/logs", { method: "DELETE" });
+        toast(`已释放 ${formatBytes(res.freed_bytes)}`, "ok");
+      }
+      loadLogsView(false);
+    } catch (err) {
+      toast(err.message, "err");
     }
-    loadLogsView();
   });
 
   // ---------- Settings, Templates & Updater ----------
@@ -791,10 +971,13 @@
         api("/api/updater/status"),
         api("/api/templates"),
       ]);
-      $("set-tg-token").value = "";
-      $("set-tg-token-hint").textContent = settings.has_global_telegram_bot_token
-        ? settings.global_telegram_bot_token_masked
-        : "";
+      setTokenFieldState(
+        "set-tg-token",
+        "set-tg-token-hint",
+        "btn-clear-global-tg-token",
+        Boolean(settings.has_global_telegram_bot_token),
+        settings.global_telegram_bot_token_masked
+      );
       $("set-tg-chat-id").value = settings.global_telegram_chat_id || "";
       $("set-event-retention").value = settings.event_retention_count || 2000;
       $("pwd-new-user").value = settings.admin_username || "admin";
@@ -918,7 +1101,15 @@
   function renderUpdater(upd) {
     $("upd-current").textContent = `v${upd.current_version}`;
     const st = $("upd-status-text");
+    const applyBtn = $("btn-apply-update");
     st.classList.remove("is-error");
+    if (upd.can_self_update === false) {
+      applyBtn.disabled = true;
+      applyBtn.title = "Docker 环境请使用 docker compose 更新";
+    } else {
+      applyBtn.disabled = false;
+      applyBtn.title = "";
+    }
     if (upd.last_error) {
       st.textContent = "检查失败";
       st.title = upd.last_error;
@@ -929,6 +1120,9 @@
     } else if (upd.checked_at) {
       st.textContent = "已是最新";
       st.title = "";
+    } else if (upd.can_self_update === false) {
+      st.textContent = "Docker 模式";
+      st.title = "Docker 环境请使用 docker compose 更新";
     } else {
       st.textContent = "";
       st.title = "";
@@ -971,8 +1165,10 @@
     const payload = {
       global_telegram_chat_id: $("set-tg-chat-id").value.trim(),
     };
-    const tok = $("set-tg-token").value.trim();
-    if (tok) payload.global_telegram_bot_token = tok;
+    const tokInput = $("set-tg-token");
+    const tok = tokInput.value.trim();
+    if (tokInput.dataset.clear === "1") payload.global_telegram_bot_token = "";
+    else if (tok) payload.global_telegram_bot_token = tok;
     try {
       await api("/api/settings", { method: "PUT", body: JSON.stringify(payload) });
       toast("已保存", "ok");

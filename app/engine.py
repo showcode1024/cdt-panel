@@ -2,12 +2,13 @@
 
 from __future__ import annotations
 
+import html as _html
 import logging
 import socket
 import threading
 import time
 from datetime import datetime
-from typing import Any, Callable, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Set, Tuple
 from zoneinfo import ZoneInfo
 
 from .aliyun_client import AliyunAccountClient, InstanceState
@@ -18,6 +19,7 @@ from .schedule import account_threshold_gb, choose_rotation_decision
 from .templates import format_account_blocks, render_notification
 
 LOG = logging.getLogger("cdt_panel.engine")
+MAX_AUTO_TTL_GRACE_SECONDS = 600
 
 
 def _tcp_health_check(status: InstanceState, port: int, timeout_seconds: int) -> bool:
@@ -91,14 +93,15 @@ class GroupRunner:
         return dict(self._running_groups)
 
     def _resolve_telegram(self, group: Dict[str, Any]) -> Tuple[str, str]:
-        token = (group.get("telegram_bot_token") or "").strip()
-        chat_id = (group.get("telegram_chat_id") or "").strip()
-        if token and chat_id:
-            return token, chat_id
-        return (
-            self.db.get_setting("global_telegram_bot_token", "").strip(),
-            self.db.get_setting("global_telegram_chat_id", "").strip(),
+        token = (
+            (group.get("telegram_bot_token") or "").strip()
+            or self.db.get_setting("global_telegram_bot_token", "").strip()
         )
+        chat_id = (
+            (group.get("telegram_chat_id") or "").strip()
+            or self.db.get_setting("global_telegram_chat_id", "").strip()
+        )
+        return token, chat_id
 
     def _notify(self, group: Dict[str, Any], text: str) -> bool:
         token, chat_id = self._resolve_telegram(group)
@@ -146,24 +149,44 @@ class GroupRunner:
                 return latest, False
             self.sleep_fn(min(poll_seconds, max(0.0, deadline - time.monotonic())))
 
-    def _converge_all(
+    def _converge_all_detailed(
         self,
         clients: Dict[int, Any],
         expected: Dict[int, str],
         timeout_seconds: int,
         poll_seconds: int,
-    ) -> Tuple[Dict[int, InstanceState], bool]:
+    ) -> Tuple[Dict[int, InstanceState], bool, List[int]]:
         deadline = time.monotonic() + max(1, timeout_seconds)
         last_attempt: Dict[int, float] = {acc_id: 0.0 for acc_id in clients}
         final: Dict[int, InstanceState] = {}
+        non_saving_logged: Set[int] = set()
 
         while True:
             final = {acc_id: client.describe_instance() for acc_id, client in clients.items()}
-            pending = [
-                acc_id for acc_id in clients if not _state_matches(final[acc_id], expected[acc_id])
-            ]
+            pending: List[int] = []
+            non_saving_stopped: List[int] = []
+
+            for acc_id in clients:
+                st = final[acc_id]
+                exp = expected[acc_id]
+                if _state_matches(st, exp):
+                    continue
+                if exp == "StoppedSaving" and st.stopped_non_saving:
+                    non_saving_stopped.append(acc_id)
+                    if acc_id not in non_saving_logged:
+                        non_saving_logged.add(acc_id)
+                        label = getattr(clients[acc_id], "label", str(acc_id))
+                        LOG.warning(
+                            "[%s] 实例已处于 Stopped 但 StoppedMode=%s（非 StopCharging），"
+                            "跳过重复停机等待，请检查阿里云控制台节省停机配置",
+                            label,
+                            st.stopped_mode,
+                        )
+                    continue
+                pending.append(acc_id)
+
             if not pending:
-                return final, True
+                return final, True, non_saving_stopped
 
             now_m = time.monotonic()
             for acc_id in pending:
@@ -175,8 +198,55 @@ class GroupRunner:
                     last_attempt[acc_id] = now_m
 
             if now_m >= deadline:
-                return final, False
+                return final, False, non_saving_stopped
             self.sleep_fn(min(poll_seconds, max(0.0, deadline - time.monotonic())))
+
+    def _converge_all(
+        self,
+        clients: Dict[int, Any],
+        expected: Dict[int, str],
+        timeout_seconds: int,
+        poll_seconds: int,
+    ) -> Tuple[Dict[int, InstanceState], bool]:
+        final, converged, _ = self._converge_all_detailed(
+            clients, expected, timeout_seconds, poll_seconds
+        )
+        return final, converged
+
+    def _record_non_saving_warning(
+        self,
+        group: Dict[str, Any],
+        state: Dict[str, Any],
+        acc_by_id: Dict[int, Dict[str, Any]],
+        final: Dict[int, InstanceState],
+        non_saving_stopped: List[int],
+        context: str,
+    ) -> None:
+        if not non_saving_stopped:
+            state["non_saving_warned_key"] = None
+            return
+        non_saving_sig = ",".join(
+            f"{aid}:{final[aid].stopped_mode or '-'}"
+            for aid in sorted(non_saving_stopped)
+        )
+        if state.get("non_saving_warned_key") != non_saving_sig:
+            affected_desc = "、".join(
+                f"{acc_by_id[aid]['label']}(StoppedMode={final[aid].stopped_mode or '-'})"
+                for aid in sorted(non_saving_stopped)
+            )
+            self.db.record_event(
+                group_id=group["id"],
+                group_name=group["name"],
+                level="WARNING",
+                event_type="non_saving_stopped",
+                summary=f"部分待机实例未处于节省停机模式：{affected_desc}",
+                detail=(
+                    f"以下实例已处于 Stopped 状态但 StoppedMode 非 StopCharging，"
+                    f"已跳过重复停机等待以避免阻塞轮换，请在阿里云控制台检查节省停机配置：\n"
+                    f"{affected_desc}\n{context}"
+                ),
+            )
+        state["non_saving_warned_key"] = non_saving_sig
 
     def _format_context(
         self,
@@ -189,7 +259,13 @@ class GroupRunner:
         for acc in accounts:
             aid = acc["id"]
             th = account_threshold_gb(group, acc)
-            tr = traffic.get(aid, 0.0)
+            tr_val = traffic.get(aid)
+            if tr_val is not None:
+                tr_str = f"{tr_val:.2f}"
+            elif acc.get("last_traffic_gb") is not None:
+                tr_str = f"{float(acc['last_traffic_gb']):.2f}*"
+            else:
+                tr_str = "-"
             st = states.get(aid, InstanceState())
             if st.error:
                 st_str = f"查询失败({st.error[:80]})"
@@ -197,13 +273,18 @@ class GroupRunner:
                 st_str = f"{st.status or '-'} / {st.stopped_mode or '-'}"
                 if st.public_ip:
                     st_str += f" ({st.public_ip})"
-            lines.append(f"• {acc['label']}: {tr:.2f}/{th:.0f} GiB | {st_str}")
+            lines.append(f"• {acc['label']}: {tr_str}/{th:.0f} GiB | {st_str}")
         return "\n".join(lines)
 
     @staticmethod
     def _format_ddns(result: DdnsResult) -> str:
         symbol = "成功" if result.ok else "失败"
-        ttl = f"，TTL={result.dns_ttl_seconds}s" if result.dns_ttl_seconds else ""
+        if getattr(result, "proxied", False):
+            ttl = "，已代理(Proxied)"
+        elif result.dns_ttl_seconds:
+            ttl = f"，TTL={result.dns_ttl_seconds}s"
+        else:
+            ttl = ""
         return f"DDNS：{symbol}（{result.action}，IP={result.ip or '-'}{ttl}；{result.detail}）"
 
     def run_group(self, group_id: int, *, trigger: str = "schedule") -> Dict[str, Any]:
@@ -235,56 +316,185 @@ class GroupRunner:
 
             clients = {acc["id"]: self.client_factory(acc) for acc in enabled_accounts}
             acc_by_id = {acc["id"]: acc for acc in enabled_accounts}
+            enabled_id_strs = {str(acc["id"]) for acc in enabled_accounts}
 
-            # 1. Query CDT traffic & initial ECS states for all enabled accounts
+            previous_active = state.get("active_account_id")
+            previous_expected = state.get("expected") or {}
+            previous_status = state.get("last_status") or {}
+            account_errors: Dict[str, str] = dict(state.get("account_errors") or {})
+
+            # 1. Query CDT traffic & initial ECS states for all enabled accounts (fault-isolated)
             traffic: Dict[int, float] = {}
             before: Dict[int, InstanceState] = {}
+            traffic_errors: Dict[int, str] = {}
             for acc in enabled_accounts:
                 aid = acc["id"]
                 try:
                     traffic[aid] = clients[aid].get_cdt_traffic_gb()
                 except Exception as exc:
-                    LOG.error("[%s/%s] 查询 CDT 流量失败: %s", group["name"], acc["label"], exc)
-                    self.db.update_account_telemetry(aid, error=str(exc))
-                    self.db.record_event(
-                        group_id=group_id,
-                        group_name=group["name"],
-                        level="ERROR",
-                        event_type="api_error",
-                        summary=f"{acc['label']} 查询 CDT 流量失败",
-                        detail=str(exc),
-                    )
-                    return {"ok": False, "error": f"{acc['label']} 查询 CDT 流量失败: {exc}"}
+                    err_str = str(exc)
+                    LOG.error("[%s/%s] 查询 CDT 流量失败: %s", group["name"], acc["label"], err_str)
+                    traffic_errors[aid] = err_str
+                    self.db.update_account_telemetry(aid, error=err_str, preserve_existing=True)
+                    if account_errors.get(str(aid)) != err_str:
+                        self.db.record_event(
+                            group_id=group_id,
+                            group_name=group["name"],
+                            level="ERROR",
+                            event_type="api_error",
+                            summary=f"{acc['label']} 查询 CDT 流量失败",
+                            detail=err_str,
+                        )
+                    account_errors[str(aid)] = err_str
+                    continue
+                account_errors.pop(str(aid), None)
                 before[aid] = clients[aid].describe_instance()
 
-            decision = choose_rotation_decision(group, enabled_accounts, traffic, now)
+            account_errors = {k: v for k, v in account_errors.items() if k in enabled_id_strs}
+            state["account_errors"] = account_errors
+
+            if not traffic:
+                state["last_run_at"] = now.isoformat(timespec="seconds")
+                self.db.save_group_runtime_state(group_id, state)
+                summary_err = "; ".join(
+                    f"{acc_by_id[aid]['label']}: {err}" for aid, err in traffic_errors.items()
+                )
+                return {"ok": False, "error": f"全部启用账号查询 CDT 流量失败: {summary_err}"}
+
+            healthy_accounts = [a for a in enabled_accounts if a["id"] not in traffic_errors]
+            healthy_clients = {a["id"]: clients[a["id"]] for a in healthy_accounts}
+
+            verify_timeout = int(group.get("verify_timeout_seconds", 600) or 600)
+            poll_seconds = int(group.get("poll_seconds", 15) or 15)
+            cf_enabled = bool(group.get("cloudflare_enabled"))
+
+            # Split-brain safety: if previous active failed CDT query, check ECS once before starting another account
+            if previous_active is not None and previous_active in traffic_errors and previous_active in clients:
+                try:
+                    prev_failed_state = clients[previous_active].describe_instance()
+                except Exception as exc:
+                    prev_failed_state = InstanceState(error=str(exc))
+                if prev_failed_state.running:
+                    prev_label = acc_by_id[previous_active]["label"]
+                    LOG.warning(
+                        "[%s] 原活动账号 %s 查询 CDT 流量失败但 ECS 仍在运行，保持其运行以防双活，仅确保其余健康备用实例停机",
+                        group["name"],
+                        prev_label,
+                    )
+                    wanted_healthy = {aid: "StoppedSaving" for aid in healthy_clients}
+                    final_healthy, converged, non_saving_stopped = self._converge_all_detailed(
+                        healthy_clients, wanted_healthy, verify_timeout, poll_seconds
+                    )
+                    for acc in healthy_accounts:
+                        aid = acc["id"]
+                        st = final_healthy.get(aid, InstanceState())
+                        self.db.update_account_telemetry(
+                            aid,
+                            traffic_gb=traffic.get(aid),
+                            status=st.status,
+                            stopped_mode=st.stopped_mode,
+                            public_ip=st.public_ip,
+                            spot_strategy=st.spot_strategy,
+                            error=st.error,
+                        )
+
+                    display_states_sb: Dict[int, InstanceState] = dict(final_healthy)
+                    for aid, err_msg in traffic_errors.items():
+                        display_states_sb[aid] = InstanceState(error=err_msg)
+                    context_sb = self._format_context(group, enabled_accounts, traffic, display_states_sb)
+                    self._record_non_saving_warning(
+                        group, state, acc_by_id, final_healthy, non_saving_stopped, context_sb
+                    )
+
+                    state["initialized"] = True
+                    state["active_account_id"] = previous_active
+                    state["active_account_label"] = prev_label
+                    if prev_failed_state.public_ip:
+                        state["active_ip"] = prev_failed_state.public_ip
+                    state["reason"] = (
+                        f"原活动账号 {prev_label} 查询 CDT 流量失败({traffic_errors[previous_active]})，"
+                        f"但实例仍在运行，暂保持现状以防双活"
+                    )
+                    next_expected = {k: v for k, v in previous_expected.items() if k in enabled_id_strs}
+                    next_expected[str(previous_active)] = "Running"
+                    for k, v in wanted_healthy.items():
+                        next_expected[str(k)] = v
+                    state["expected"] = next_expected
+
+                    next_last_status = {k: v for k, v in previous_status.items() if k in enabled_id_strs}
+                    next_last_status[str(previous_active)] = {
+                        "status": prev_failed_state.status,
+                        "stopped_mode": prev_failed_state.stopped_mode,
+                        "public_ip": prev_failed_state.public_ip,
+                    }
+                    for aid, st in final_healthy.items():
+                        next_last_status[str(aid)] = {
+                            "status": st.status,
+                            "stopped_mode": st.stopped_mode,
+                            "public_ip": st.public_ip,
+                        }
+                    state["last_status"] = next_last_status
+                    state["last_run_at"] = now.isoformat(timespec="seconds")
+                    state["last_converged"] = converged
+                    self.db.save_group_runtime_state(group_id, state)
+                    return {
+                        "ok": False,
+                        "error": (
+                            f"原活动账号 {prev_label} 查询 CDT 流量失败且 ECS 仍在运行，"
+                            f"已保持原活动实例以防双活: {traffic_errors[previous_active]}"
+                        ),
+                        "converged": converged,
+                        "mode": state.get("mode", "degraded"),
+                        "active_account_id": previous_active,
+                        "active_ip": state.get("active_ip"),
+                        "ddns": state.get("last_ddns"),
+                    }
+
+            decision = choose_rotation_decision(group, healthy_accounts, traffic, now)
             wanted: Dict[int, str] = {
                 aid: ("Running" if aid == decision.active_account_id else "StoppedSaving")
-                for aid in clients
+                for aid in healthy_clients
             }
 
-            previous_active = state.get("active_account_id")
-            previous_expected = state.get("expected") or {}
-            previous_status = state.get("last_status") or {}
-
-            scheduled_handover = not bootstrap and (
+            shift_changed = (
                 state.get("pending_shift_key") == decision.shift_key
                 or state.get("last_shift_key") != decision.shift_key
+            )
+            circuit_breaker_recovery = (
+                not bootstrap
+                and previous_active is None
+                and state.get("mode") in {"circuit_breaker", "circuit_breaker_pending"}
+                and decision.active_account_id is not None
+            )
+            scheduled_handover = (
+                not bootstrap
+                and not circuit_breaker_recovery
+                and decision.mode == "normal"
+                and shift_changed
+                and (previous_active != decision.active_account_id)
             )
 
             recovery_detected = (
                 not bootstrap
                 and decision.active_account_id is not None
                 and previous_active == decision.active_account_id
-                and previous_expected.get(str(decision.active_account_id)) == "Running"
-                and previous_status.get(str(decision.active_account_id), {}).get("status") == "Running"
+                and (
+                    (
+                        previous_expected.get(str(decision.active_account_id)) == "Running"
+                        and previous_status.get(str(decision.active_account_id), {}).get("status") == "Running"
+                    )
+                    or state.get("recovery_pending_for") == decision.active_account_id
+                )
                 and not before[decision.active_account_id].running
             )
 
             # Compact single-line summary log (instead of dumping huge JSON!)
             active_label = acc_by_id[decision.active_account_id]["label"] if decision.active_account_id else "NONE"
             traffic_brief = ", ".join(
-                f"{acc['label']}={traffic[acc['id']]:.2f}G" for acc in enabled_accounts
+                f"{acc['label']}={traffic[acc['id']]:.2f}G"
+                if acc["id"] in traffic
+                else f"{acc['label']}=ERR"
+                for acc in enabled_accounts
             )
             LOG.info(
                 "[%s] mode=%s active=%s trigger=%s traffic=[%s]",
@@ -295,33 +505,32 @@ class GroupRunner:
                 traffic_brief,
             )
 
-            verify_timeout = int(group.get("verify_timeout_seconds", 600) or 600)
-            poll_seconds = int(group.get("poll_seconds", 15) or 15)
-            cf_enabled = bool(group.get("cloudflare_enabled"))
-
             ddns_result = DdnsResult(True, "skipped", None, "未启用 Cloudflare DDNS")
             ddns_needed = False
             old_running_ids: List[int] = []
             handover_grace = 0
             final: Dict[int, InstanceState] = dict(before)
             converged = False
+            non_saving_stopped: List[int] = []
 
             if decision.mode == "circuit_breaker":
-                final, converged = self._converge_all(clients, wanted, verify_timeout, poll_seconds)
+                final, converged, non_saving_stopped = self._converge_all_detailed(
+                    healthy_clients, wanted, verify_timeout, poll_seconds
+                )
             else:
                 assert decision.active_account_id is not None
                 active_id = decision.active_account_id
                 old_running_ids = [
-                    aid for aid in clients if aid != active_id and before[aid].running
+                    aid for aid in healthy_clients if aid != active_id and before[aid].running
                 ]
 
                 # Stage 1: bring new active instance up without touching old running instances
                 active_state, active_ready = self._wait_for_instance(
-                    group, clients[active_id], "Running", verify_timeout, poll_seconds
+                    group, healthy_clients[active_id], "Running", verify_timeout, poll_seconds
                 )
                 final = {
-                    aid: (active_state if aid == active_id else clients[aid].describe_instance())
-                    for aid in clients
+                    aid: (active_state if aid == active_id else healthy_clients[aid].describe_instance())
+                    for aid in healthy_clients
                 }
 
                 if active_ready:
@@ -330,10 +539,12 @@ class GroupRunner:
                         ddns_needed = (
                             bootstrap
                             or scheduled_handover
+                            or circuit_breaker_recovery
                             or bool(old_running_ids)
                             or previous_active != active_id
                             or recovery_detected
                             or state.get("active_ip") != active_ip
+                            or not state.get("last_ddns", {}).get("ok", True)
                             or trigger == "manual"
                         )
                         if not active_ip:
@@ -353,13 +564,29 @@ class GroupRunner:
 
                     # Stage 2 & 3: DNS grace period -> re-verify new instance -> StopCharging old instances
                     if old_running_ids and ddns_result.ok:
-                        if cf_enabled:
-                            handover_grace = max(
-                                int(group.get("dns_grace_seconds", 180) or 0),
-                                ddns_result.dns_ttl_seconds or 0,
-                            )
+                        configured_grace = int(group.get("dns_grace_seconds", 180) or 0)
+                        if configured_grace <= 0:
+                            handover_grace = 0
+                        elif cf_enabled:
+                            raw_ttl = ddns_result.dns_ttl_seconds or 0
+                            ttl_grace = min(raw_ttl, MAX_AUTO_TTL_GRACE_SECONDS)
+                            if raw_ttl > MAX_AUTO_TTL_GRACE_SECONDS:
+                                LOG.warning(
+                                    "[%s] Cloudflare 记录 TTL=%ss 超过上限，已截断缓冲期为 %ss 以免阻塞轮换组",
+                                    group["name"],
+                                    raw_ttl,
+                                    MAX_AUTO_TTL_GRACE_SECONDS,
+                                )
+                            if (
+                                ddns_result.action == "unchanged"
+                                and state.get("last_ddns", {}).get("ok")
+                                and state.get("last_ddns", {}).get("ip") == active_ip
+                            ):
+                                handover_grace = 0
+                            else:
+                                handover_grace = max(configured_grace, ttl_grace)
                         else:
-                            handover_grace = int(group.get("dns_grace_seconds", 0) or 0)
+                            handover_grace = configured_grace
 
                         if handover_grace > 0:
                             old_names = ", ".join(acc_by_id[i]["label"] for i in old_running_ids)
@@ -371,11 +598,11 @@ class GroupRunner:
                             )
                             self.sleep_fn(handover_grace)
 
-                        active_after_grace = clients[active_id].describe_instance()
+                        active_after_grace = healthy_clients[active_id].describe_instance()
                         ip_stable = (not cf_enabled) or (active_after_grace.public_ip == ddns_result.ip)
                         if self._active_ready(group, active_after_grace) and ip_stable:
-                            final, converged = self._converge_all(
-                                clients, wanted, verify_timeout, poll_seconds
+                            final, converged, non_saving_stopped = self._converge_all_detailed(
+                                healthy_clients, wanted, verify_timeout, poll_seconds
                             )
                         else:
                             LOG.error(
@@ -386,13 +613,13 @@ class GroupRunner:
                                 aid: (
                                     active_after_grace
                                     if aid == active_id
-                                    else clients[aid].describe_instance()
+                                    else healthy_clients[aid].describe_instance()
                                 )
-                                for aid in clients
+                                for aid in healthy_clients
                             }
                     elif not old_running_ids and ddns_result.ok:
-                        final, converged = self._converge_all(
-                            clients, wanted, verify_timeout, poll_seconds
+                        final, converged, non_saving_stopped = self._converge_all_detailed(
+                            healthy_clients, wanted, verify_timeout, poll_seconds
                         )
                     elif old_running_ids:
                         LOG.error("[%s] DDNS 失败，保留旧实例不执行 StopCharging", group["name"])
@@ -403,8 +630,8 @@ class GroupRunner:
                         acc_by_id[active_id]["label"],
                     )
 
-            # Persist per-account telemetry to SQLite for live dashboard
-            for acc in enabled_accounts:
+            # Persist per-account telemetry to SQLite for healthy accounts (failed accounts preserved earlier)
+            for acc in healthy_accounts:
                 aid = acc["id"]
                 st = final.get(aid, InstanceState())
                 self.db.update_account_telemetry(
@@ -417,7 +644,23 @@ class GroupRunner:
                     error=st.error,
                 )
 
-            context = self._format_context(group, enabled_accounts, traffic, final)
+            display_states: Dict[int, InstanceState] = dict(final)
+            for aid, err_msg in traffic_errors.items():
+                display_states[aid] = InstanceState(error=err_msg)
+            display_traffic: Dict[int, float] = {
+                acc["id"]: (
+                    traffic[acc["id"]]
+                    if acc["id"] in traffic
+                    else float(acc.get("last_traffic_gb") or 0.0)
+                )
+                for acc in enabled_accounts
+            }
+
+            context = self._format_context(group, enabled_accounts, traffic, display_states)
+            self._record_non_saving_warning(
+                group, state, acc_by_id, final, non_saving_stopped, context
+            )
+
             old_names = ", ".join(acc_by_id[i]["label"] for i in old_running_ids)
             handover_note = (
                 f"切换缓冲期保留旧实例 [{old_names}] {handover_grace} 秒。"
@@ -426,8 +669,6 @@ class GroupRunner:
             )
 
             # Notifications & structured event log (rendered via editable Telegram HTML templates)
-            import html as _html
-
             if ddns_result.action in {"updated", "unchanged"} and ddns_result.ok:
                 ddns_short = "✅ 已同步"
             elif ddns_result.action == "skipped":
@@ -437,8 +678,8 @@ class GroupRunner:
 
             tg_blocks = format_account_blocks(
                 enabled_accounts,
-                traffic,
-                final,
+                display_traffic,
+                display_states,
                 active_account_id=decision.active_account_id,
                 ddns_short=ddns_short if cf_enabled else None,
             )
@@ -453,6 +694,8 @@ class GroupRunner:
                 "context": tg_blocks,
                 "time": now.strftime("%Y-%m-%d %H:%M"),
             }
+            run_succeeded = converged and ddns_result.ok
+
             if decision.mode == "circuit_breaker":
                 if converged and state.get("mode") != "circuit_breaker":
                     msg = render_notification(self.db, "circuit_breaker", **tpl_vars)
@@ -465,19 +708,64 @@ class GroupRunner:
                         summary="触发全组流量熔断，全员已节省停机",
                         detail=context,
                     )
-                elif not converged and state.get("mode") != "circuit_breaker_pending":
-                    msg = f"⚠️ [{group['name']}] 熔断停机未在窗口内完全确认\n{context}"
+                elif not converged:
+                    alert_key = f"circuit_breaker_pending:{decision.shift_key}"
+                    if state.get("last_alert_key") != alert_key:
+                        msg = (
+                            f"⚠️ [{_html.escape(group['name'])}] 熔断停机未在窗口内完全确认\n"
+                            f"{_html.escape(context)}"
+                        )
+                        self._notify(group, msg)
+                        self.db.record_event(
+                            group_id=group_id,
+                            group_name=group["name"],
+                            level="ERROR",
+                            event_type="circuit_breaker_failed",
+                            summary="熔断停机超时未确认",
+                            detail=context,
+                        )
+                        state["last_alert_key"] = alert_key
+            elif circuit_breaker_recovery:
+                if run_succeeded:
+                    msg = (
+                        f"🟢 <b>CDT 熔断恢复报告（换班组：{_html.escape(group['name'])}）</b>\n\n"
+                        f"🕒 <b>当前班次：</b>{_html.escape(decision.shift_label or decision.shift_key)}\n"
+                        f"📌 <b>恢复说明：</b>{_html.escape(decision.reason)}\n"
+                        f"━━━━━━━━━━━━━━\n\n"
+                        f"{tg_blocks}"
+                    )
                     self._notify(group, msg)
                     self.db.record_event(
                         group_id=group_id,
                         group_name=group["name"],
-                        level="ERROR",
-                        event_type="circuit_breaker_failed",
-                        summary="熔断停机超时未确认",
-                        detail=context,
+                        level="INFO",
+                        event_type="circuit_breaker_recovery",
+                        summary=f"熔断恢复 -> {active_label}",
+                        detail=f"{decision.reason}\n{self._format_ddns(ddns_result)}\n{context}",
                     )
+                else:
+                    alert_key = f"circuit_breaker_recovery_failed:{decision.shift_key}:{decision.active_account_id}"
+                    if state.get("last_alert_key") != alert_key:
+                        msg = "\n".join(
+                            [
+                                f"⚠️ [{_html.escape(group['name'])}] 熔断恢复异常",
+                                _html.escape(decision.reason),
+                                _html.escape(self._format_ddns(ddns_result)),
+                                _html.escape(context),
+                            ]
+                        )
+                        self._notify(group, msg)
+                        self.db.record_event(
+                            group_id=group_id,
+                            group_name=group["name"],
+                            level="ERROR",
+                            event_type="circuit_breaker_recovery_failed",
+                            summary=f"熔断恢复失败（目标 {active_label}）",
+                            detail=f"{self._format_ddns(ddns_result)}\n{context}",
+                        )
+                        state["last_alert_key"] = alert_key
             elif scheduled_handover:
-                if converged and ddns_result.ok:
+                if run_succeeded:
                     msg = render_notification(self.db, "handover", **tpl_vars)
                     self._notify(group, msg)
                     self.db.record_event(
@@ -488,19 +776,25 @@ class GroupRunner:
                         summary=f"换班完成 -> {active_label}",
                         detail=f"{self._format_ddns(ddns_result)}\n{context}",
                     )
-                elif state.get("shift_exception_sent_for") != decision.shift_key:
-                    msg = render_notification(self.db, "handover_failed", **tpl_vars)
-                    self._notify(group, msg)
-                    self.db.record_event(
-                        group_id=group_id,
-                        group_name=group["name"],
-                        level="ERROR",
-                        event_type="handover_failed",
-                        summary=f"换班异常（目标 {active_label}）",
-                        detail=f"{self._format_ddns(ddns_result)}\n{context}",
-                    )
+                else:
+                    alert_key = f"handover_failed:{decision.shift_key}:{decision.active_account_id}"
+                    if (
+                        state.get("last_alert_key") != alert_key
+                        and state.get("shift_exception_sent_for") != decision.shift_key
+                    ):
+                        msg = render_notification(self.db, "handover_failed", **tpl_vars)
+                        self._notify(group, msg)
+                        self.db.record_event(
+                            group_id=group_id,
+                            group_name=group["name"],
+                            level="ERROR",
+                            event_type="handover_failed",
+                            summary=f"换班异常（目标 {active_label}）",
+                            detail=f"{self._format_ddns(ddns_result)}\n{context}",
+                        )
+                        state["last_alert_key"] = alert_key
             elif recovery_detected:
-                if converged and ddns_result.ok:
+                if run_succeeded:
                     msg = render_notification(self.db, "recovery", **tpl_vars)
                     self._notify(group, msg)
                     self.db.record_event(
@@ -512,20 +806,23 @@ class GroupRunner:
                         detail=f"{self._format_ddns(ddns_result)}\n{context}",
                     )
                 else:
-                    msg = render_notification(self.db, "recovery_failed", **tpl_vars)
-                    self._notify(group, msg)
-                    self.db.record_event(
-                        group_id=group_id,
-                        group_name=group["name"],
-                        level="ERROR",
-                        event_type="recovery_failed",
-                        summary=f"抢占恢复失败 ({active_label})",
-                        detail=f"{self._format_ddns(ddns_result)}\n{context}",
-                    )
+                    alert_key = f"recovery_failed:{decision.active_account_id}"
+                    if state.get("last_alert_key") != alert_key:
+                        msg = render_notification(self.db, "recovery_failed", **tpl_vars)
+                        self._notify(group, msg)
+                        self.db.record_event(
+                            group_id=group_id,
+                            group_name=group["name"],
+                            level="ERROR",
+                            event_type="recovery_failed",
+                            summary=f"抢占恢复失败 ({active_label})",
+                            detail=f"{self._format_ddns(ddns_result)}\n{context}",
+                        )
+                        state["last_alert_key"] = alert_key
             elif previous_active is not None and previous_active != decision.active_account_id:
                 label_event = "手动切换" if decision.mode == "manual" else "临时换班/故障转移"
                 tpl_key = "manual_switch" if decision.mode == "manual" else "failover"
-                if converged and ddns_result.ok:
+                if run_succeeded:
                     msg = render_notification(self.db, tpl_key, **tpl_vars)
                     self._notify(group, msg)
                     self.db.record_event(
@@ -537,34 +834,78 @@ class GroupRunner:
                         detail=f"{decision.reason}\n{self._format_ddns(ddns_result)}\n{context}",
                     )
                 else:
-                    msg = "\n".join(
-                        [
-                            f"⚠️ [{group['name']}] {label_event}异常",
-                            decision.reason,
-                            self._format_ddns(ddns_result),
-                            context,
-                        ]
+                    alert_key = f"failover_failed:{decision.mode}:{decision.active_account_id}:{decision.shift_key}"
+                    if state.get("last_alert_key") != alert_key:
+                        msg = "\n".join(
+                            [
+                                f"⚠️ [{_html.escape(group['name'])}] {_html.escape(label_event)}异常",
+                                _html.escape(decision.reason),
+                                _html.escape(self._format_ddns(ddns_result)),
+                                _html.escape(context),
+                            ]
+                        )
+                        self._notify(group, msg)
+                        self.db.record_event(
+                            group_id=group_id,
+                            group_name=group["name"],
+                            level="ERROR",
+                            event_type="failover_failed",
+                            summary=f"{label_event}失败（目标 {active_label}）",
+                            detail=f"{self._format_ddns(ddns_result)}\n{context}",
+                        )
+                        state["last_alert_key"] = alert_key
+            elif (
+                not bootstrap
+                and decision.mode == "failover"
+                and previous_active == decision.active_account_id
+                and state.get("mode") != "failover"
+            ):
+                if run_succeeded:
+                    msg = render_notification(self.db, "failover", **tpl_vars)
+                    self._notify(group, msg)
+                    self.db.record_event(
+                        group_id=group_id,
+                        group_name=group["name"],
+                        level="WARNING",
+                        event_type="failover",
+                        summary=f"临时换班/故障转移 -> {active_label}",
+                        detail=f"{decision.reason}\n{self._format_ddns(ddns_result)}\n{context}",
                     )
+                else:
+                    alert_key = f"failover_failed:failover:{decision.active_account_id}:{decision.shift_key}"
+                    if state.get("last_alert_key") != alert_key:
+                        msg = "\n".join(
+                            [
+                                f"⚠️ [{_html.escape(group['name'])}] 临时换班/故障转移异常",
+                                _html.escape(decision.reason),
+                                _html.escape(self._format_ddns(ddns_result)),
+                                _html.escape(context),
+                            ]
+                        )
+                        self._notify(group, msg)
+                        self.db.record_event(
+                            group_id=group_id,
+                            group_name=group["name"],
+                            level="ERROR",
+                            event_type="failover_failed",
+                            summary=f"临时换班/故障转移失败（目标 {active_label}）",
+                            detail=f"{self._format_ddns(ddns_result)}\n{context}",
+                        )
+                        state["last_alert_key"] = alert_key
+            elif ddns_needed and not ddns_result.ok:
+                alert_key = f"ddns_failed:{decision.active_account_id}:{ddns_result.ip or ''}"
+                if state.get("last_alert_key") != alert_key:
+                    msg = render_notification(self.db, "ddns_failed", **tpl_vars)
                     self._notify(group, msg)
                     self.db.record_event(
                         group_id=group_id,
                         group_name=group["name"],
                         level="ERROR",
-                        event_type="failover_failed",
-                        summary=f"{label_event}失败（目标 {active_label}）",
+                        event_type="ddns_failed",
+                        summary="Cloudflare DDNS 同步失败",
                         detail=f"{self._format_ddns(ddns_result)}\n{context}",
                     )
-            elif ddns_needed and not ddns_result.ok:
-                msg = render_notification(self.db, "ddns_failed", **tpl_vars)
-                self._notify(group, msg)
-                self.db.record_event(
-                    group_id=group_id,
-                    group_name=group["name"],
-                    level="ERROR",
-                    event_type="ddns_failed",
-                    summary="Cloudflare DDNS 同步失败",
-                    detail=f"{self._format_ddns(ddns_result)}\n{context}",
-                )
+                    state["last_alert_key"] = alert_key
             elif bootstrap and converged:
                 self.db.record_event(
                     group_id=group_id,
@@ -577,15 +918,12 @@ class GroupRunner:
 
             # Persist group runtime state
             state["initialized"] = True
-            if bootstrap:
+            if run_succeeded:
+                state["last_alert_key"] = None
                 state["last_shift_key"] = decision.shift_key
                 state["pending_shift_key"] = None
                 state["shift_exception_sent_for"] = None
-            elif decision.mode == "circuit_breaker" and converged:
-                state["last_shift_key"] = decision.shift_key
-                state["pending_shift_key"] = None
-                state["shift_exception_sent_for"] = None
-            elif scheduled_handover and converged and ddns_result.ok:
+            elif bootstrap:
                 state["last_shift_key"] = decision.shift_key
                 state["pending_shift_key"] = None
                 state["shift_exception_sent_for"] = None
@@ -593,7 +931,20 @@ class GroupRunner:
                 state["pending_shift_key"] = decision.shift_key
                 state["shift_exception_sent_for"] = decision.shift_key
 
-            state["active_account_id"] = decision.active_account_id if converged else previous_active
+            if decision.mode == "circuit_breaker" or previous_active != decision.active_account_id:
+                state["recovery_pending_for"] = None
+            elif recovery_detected:
+                state["recovery_pending_for"] = (
+                    None if run_succeeded else decision.active_account_id
+                )
+            elif (
+                run_succeeded
+                and decision.active_account_id is not None
+                and final[decision.active_account_id].running
+            ):
+                state["recovery_pending_for"] = None
+
+            state["active_account_id"] = decision.active_account_id if run_succeeded else previous_active
             state["active_account_label"] = (
                 acc_by_id[state["active_account_id"]]["label"]
                 if state.get("active_account_id") in acc_by_id
@@ -607,23 +958,28 @@ class GroupRunner:
                     state["active_ip"] = final[decision.active_account_id].public_ip
                 else:
                     state["active_ip"] = None
-            state["mode"] = (
-                "circuit_breaker"
-                if decision.mode == "circuit_breaker" and converged
-                else "circuit_breaker_pending"
-                if decision.mode == "circuit_breaker"
-                else decision.mode
-            )
+            if decision.mode == "circuit_breaker":
+                state["mode"] = "circuit_breaker" if converged else "circuit_breaker_pending"
+            elif run_succeeded or bootstrap:
+                state["mode"] = decision.mode
+            else:
+                state["mode"] = state.get("mode") or decision.mode
             state["reason"] = decision.reason
-            state["expected"] = {str(k): v for k, v in wanted.items()}
-            state["last_status"] = {
-                str(aid): {
+
+            next_expected = {k: v for k, v in previous_expected.items() if k in enabled_id_strs}
+            for k, v in wanted.items():
+                next_expected[str(k)] = v
+            state["expected"] = next_expected
+
+            next_last_status = {k: v for k, v in previous_status.items() if k in enabled_id_strs}
+            for aid, st in final.items():
+                next_last_status[str(aid)] = {
                     "status": st.status,
                     "stopped_mode": st.stopped_mode,
                     "public_ip": st.public_ip,
                 }
-                for aid, st in final.items()
-            }
+            state["last_status"] = next_last_status
+
             state["last_ddns"] = {
                 "ok": ddns_result.ok,
                 "action": ddns_result.action,

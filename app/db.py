@@ -3,14 +3,82 @@
 from __future__ import annotations
 
 import json
+import math
 import sqlite3
 import threading
 from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, Iterator, List, Optional
+from zoneinfo import ZoneInfo
 
 from .security import SecretBox, hash_password, mask_secret, verify_password
+
+
+def _parse_env_value(raw: str) -> str:
+    """Parse a .env value, preserving '#' inside quotes and stripping unquoted inline comments."""
+    val = raw.strip()
+    if not val:
+        return ""
+    if val[0] in {"'", '"'}:
+        quote = val[0]
+        chars: List[str] = []
+        i = 1
+        while i < len(val):
+            ch = val[i]
+            if quote == '"' and ch == "\\" and i + 1 < len(val):
+                next_ch = val[i + 1]
+                if next_ch in {'"', "\\"}:
+                    chars.append(next_ch)
+                    i += 2
+                    continue
+            if ch == quote:
+                rest = val[i + 1 :].strip()
+                if not rest or rest.startswith("#"):
+                    return "".join(chars)
+                break
+            chars.append(ch)
+            i += 1
+        if len(val) >= 2 and val[-1] == quote:
+            return val[1:-1]
+    return val.split("#", 1)[0].strip()
+
+
+def _env_parse_int(
+    parsed: Dict[str, str],
+    key: str,
+    default: int,
+    minimum: int,
+    maximum: int,
+) -> int:
+    raw = (parsed.get(key) or "").strip()
+    if not raw:
+        return default
+    try:
+        val = int(raw)
+    except ValueError:
+        raise ValueError(f"配置项 {key} 数值无效：{raw}")
+    if val < minimum or val > maximum:
+        raise ValueError(f"配置项 {key} 超出允许范围（{minimum}~{maximum}）：{val}")
+    return val
+
+
+def _env_parse_float(
+    parsed: Dict[str, str],
+    key: str,
+    default: float,
+    minimum: float,
+) -> float:
+    raw = (parsed.get(key) or "").strip()
+    if not raw:
+        return default
+    try:
+        val = float(raw)
+    except ValueError:
+        raise ValueError(f"配置项 {key} 数值无效：{raw}")
+    if not math.isfinite(val) or val < minimum:
+        raise ValueError(f"配置项 {key} 数值无效（不能小于 {minimum}）：{raw}")
+    return val
 
 
 def utc_now_iso() -> str:
@@ -359,24 +427,24 @@ class Database:
                 (
                     payload["name"].strip(),
                     1 if payload.get("enabled", True) else 0,
-                    payload.get("timezone", "Asia/Shanghai"),
-                    payload.get("schedule_mode", "time_rules"),
-                    int(payload.get("round_robin_days", 1)),
-                    payload.get("round_robin_anchor", "2026-01-01"),
-                    int(payload.get("check_interval_seconds", 60)),
-                    int(payload.get("verify_timeout_seconds", 600)),
-                    int(payload.get("poll_seconds", 15)),
-                    float(payload.get("default_traffic_threshold_gb", 188.0)),
-                    int(payload.get("dns_grace_seconds", 180)),
-                    int(payload.get("healthcheck_port", 0)),
-                    int(payload.get("healthcheck_timeout_seconds", 5)),
+                    (payload.get("timezone") or "Asia/Shanghai").strip(),
+                    (payload.get("schedule_mode") or "time_rules").strip(),
+                    int(payload["round_robin_days"]) if payload.get("round_robin_days") is not None else 1,
+                    (payload.get("round_robin_anchor") or "2026-01-01").strip(),
+                    int(payload["check_interval_seconds"]) if payload.get("check_interval_seconds") is not None else 60,
+                    int(payload["verify_timeout_seconds"]) if payload.get("verify_timeout_seconds") is not None else 600,
+                    int(payload.get("poll_seconds") or 15),
+                    float(payload["default_traffic_threshold_gb"]) if payload.get("default_traffic_threshold_gb") is not None else 188.0,
+                    int(payload["dns_grace_seconds"]) if payload.get("dns_grace_seconds") is not None else 180,
+                    int(payload["healthcheck_port"]) if payload.get("healthcheck_port") is not None else 0,
+                    int(payload.get("healthcheck_timeout_seconds") or 5),
                     1 if payload.get("cloudflare_enabled", False) else 0,
                     cf_token,
-                    payload.get("cloudflare_zone_id", "").strip(),
-                    payload.get("cloudflare_record_id", "").strip(),
-                    payload.get("cloudflare_record_name", "").strip(),
+                    (payload.get("cloudflare_zone_id") or "").strip(),
+                    (payload.get("cloudflare_record_id") or "").strip(),
+                    (payload.get("cloudflare_record_name") or "").strip(),
                     tg_token,
-                    payload.get("telegram_chat_id", "").strip(),
+                    (payload.get("telegram_chat_id") or "").strip(),
                     now,
                     now,
                 ),
@@ -406,6 +474,47 @@ class Database:
         else:
             tg_token = self.secret_box.encrypt(tg_token_in.strip())
 
+        poll_seconds = (
+            int(payload["poll_seconds"])
+            if payload.get("poll_seconds") is not None
+            else existing["poll_seconds"]
+        )
+        healthcheck_timeout_seconds = (
+            int(payload["healthcheck_timeout_seconds"])
+            if payload.get("healthcheck_timeout_seconds") is not None
+            else existing["healthcheck_timeout_seconds"]
+        )
+        round_robin_days = (
+            int(payload["round_robin_days"])
+            if payload.get("round_robin_days") is not None
+            else existing["round_robin_days"]
+        )
+        check_interval_seconds = (
+            int(payload["check_interval_seconds"])
+            if payload.get("check_interval_seconds") is not None
+            else existing["check_interval_seconds"]
+        )
+        verify_timeout_seconds = (
+            int(payload["verify_timeout_seconds"])
+            if payload.get("verify_timeout_seconds") is not None
+            else existing["verify_timeout_seconds"]
+        )
+        default_traffic_threshold_gb = (
+            float(payload["default_traffic_threshold_gb"])
+            if payload.get("default_traffic_threshold_gb") is not None
+            else existing["default_traffic_threshold_gb"]
+        )
+        dns_grace_seconds = (
+            int(payload["dns_grace_seconds"])
+            if payload.get("dns_grace_seconds") is not None
+            else existing["dns_grace_seconds"]
+        )
+        healthcheck_port = (
+            int(payload["healthcheck_port"])
+            if payload.get("healthcheck_port") is not None
+            else existing["healthcheck_port"]
+        )
+
         with self._connect() as conn:
             conn.execute(
                 """
@@ -422,26 +531,26 @@ class Database:
                 WHERE id = ?
                 """,
                 (
-                    payload.get("name", existing["name"]).strip(),
-                    1 if payload.get("enabled", existing["enabled"]) else 0,
-                    payload.get("timezone", existing["timezone"]),
-                    payload.get("schedule_mode", existing["schedule_mode"]),
-                    int(payload.get("round_robin_days", existing["round_robin_days"])),
-                    payload.get("round_robin_anchor", existing["round_robin_anchor"]),
-                    int(payload.get("check_interval_seconds", existing["check_interval_seconds"])),
-                    int(payload.get("verify_timeout_seconds", existing["verify_timeout_seconds"])),
-                    int(payload.get("poll_seconds", existing["poll_seconds"])),
-                    float(payload.get("default_traffic_threshold_gb", existing["default_traffic_threshold_gb"])),
-                    int(payload.get("dns_grace_seconds", existing["dns_grace_seconds"])),
-                    int(payload.get("healthcheck_port", existing["healthcheck_port"])),
-                    int(payload.get("healthcheck_timeout_seconds", existing["healthcheck_timeout_seconds"])),
-                    1 if payload.get("cloudflare_enabled", existing["cloudflare_enabled"]) else 0,
+                    (payload["name"] if payload.get("name") is not None else existing["name"]).strip(),
+                    1 if (payload["enabled"] if payload.get("enabled") is not None else existing["enabled"]) else 0,
+                    (payload["timezone"] if payload.get("timezone") is not None else existing["timezone"]).strip(),
+                    (payload["schedule_mode"] if payload.get("schedule_mode") is not None else existing["schedule_mode"]).strip(),
+                    round_robin_days,
+                    (payload["round_robin_anchor"] if payload.get("round_robin_anchor") is not None else existing["round_robin_anchor"]).strip(),
+                    check_interval_seconds,
+                    verify_timeout_seconds,
+                    poll_seconds,
+                    default_traffic_threshold_gb,
+                    dns_grace_seconds,
+                    healthcheck_port,
+                    healthcheck_timeout_seconds,
+                    1 if (payload["cloudflare_enabled"] if payload.get("cloudflare_enabled") is not None else existing["cloudflare_enabled"]) else 0,
                     cf_token,
-                    payload.get("cloudflare_zone_id", existing["cloudflare_zone_id"]).strip(),
-                    payload.get("cloudflare_record_id", existing["cloudflare_record_id"]).strip(),
-                    payload.get("cloudflare_record_name", existing["cloudflare_record_name"]).strip(),
+                    (payload["cloudflare_zone_id"] if payload.get("cloudflare_zone_id") is not None else existing["cloudflare_zone_id"]).strip(),
+                    (payload["cloudflare_record_id"] if payload.get("cloudflare_record_id") is not None else existing["cloudflare_record_id"]).strip(),
+                    (payload["cloudflare_record_name"] if payload.get("cloudflare_record_name") is not None else existing["cloudflare_record_name"]).strip(),
                     tg_token,
-                    payload.get("telegram_chat_id", existing["telegram_chat_id"]).strip(),
+                    (payload["telegram_chat_id"] if payload.get("telegram_chat_id") is not None else existing["telegram_chat_id"]).strip(),
                     utc_now_iso(),
                     group_id,
                 ),
@@ -546,6 +655,9 @@ class Database:
         else:
             threshold_val = existing["traffic_threshold_gb"]
 
+        enabled_in = payload.get("enabled")
+        enabled_val = 1 if (existing["enabled"] if enabled_in is None else enabled_in) else 0
+
         with self._connect() as conn:
             conn.execute(
                 """
@@ -558,7 +670,7 @@ class Database:
                 """,
                 (
                     payload.get("label", existing["label"]).strip(),
-                    1 if payload.get("enabled", existing["enabled"]) else 0,
+                    enabled_val,
                     int(payload.get("priority", existing["priority"])),
                     payload.get("access_key_id", existing["access_key_id"]).strip(),
                     sk_enc,
@@ -569,6 +681,11 @@ class Database:
                     account_id,
                 ),
             )
+            if not enabled_val:
+                conn.execute(
+                    "UPDATE rotation_groups SET manual_active_account_id = NULL WHERE manual_active_account_id = ?",
+                    (account_id,),
+                )
             if "schedules" in payload and payload["schedules"] is not None:
                 conn.execute("DELETE FROM account_schedules WHERE account_id = ?", (account_id,))
                 for idx, sched in enumerate(payload["schedules"], start=1):
@@ -609,10 +726,22 @@ class Database:
         public_ip: Optional[str] = None,
         spot_strategy: Optional[str] = None,
         error: Optional[str] = None,
+        preserve_existing: bool = False,
     ) -> None:
-        with self._connect() as conn:
-            conn.execute(
+        if preserve_existing:
+            sql = """
+                UPDATE accounts SET
+                    last_traffic_gb = COALESCE(?, last_traffic_gb),
+                    last_status = COALESCE(?, last_status),
+                    last_stopped_mode = COALESCE(?, last_stopped_mode),
+                    last_public_ip = COALESCE(?, last_public_ip),
+                    last_spot_strategy = COALESCE(?, last_spot_strategy),
+                    last_error = ?,
+                    last_checked_at = ?
+                WHERE id = ?
                 """
+        else:
+            sql = """
                 UPDATE accounts SET
                     last_traffic_gb = COALESCE(?, last_traffic_gb),
                     last_status = ?,
@@ -622,7 +751,10 @@ class Database:
                     last_error = ?,
                     last_checked_at = ?
                 WHERE id = ?
-                """,
+                """
+        with self._connect() as conn:
+            conn.execute(
+                sql,
                 (
                     traffic_gb,
                     status,
@@ -737,7 +869,7 @@ class Database:
     def import_legacy_env(self, group_name: str, env_text: str) -> Dict[str, Any]:
         """Parse legacy aliyun_cdt_ha.py .env format and create a rotation group + A/B accounts."""
         parsed: Dict[str, str] = {}
-        for raw_line in env_text.splitlines():
+        for raw_line in env_text.lstrip("\ufeff").splitlines():
             line = raw_line.strip()
             if not line or line.startswith("#"):
                 continue
@@ -746,10 +878,10 @@ class Database:
             if "=" not in line:
                 continue
             k, v = line.split("=", 1)
-            k, v = k.strip(), v.strip()
-            if len(v) >= 2 and v[0] == v[-1] and v[0] in {"'", '"'}:
-                v = v[1:-1]
-            parsed[k] = v
+            k = k.strip()
+            if not k:
+                continue
+            parsed[k] = _parse_env_value(v)
 
         required = [
             "ALIYUN_A_ACCESS_KEY_ID",
@@ -765,6 +897,19 @@ class Database:
         if missing:
             raise ValueError(f"缺少必填配置项：{', '.join(missing)}")
 
+        tz_name = (parsed.get("SCHEDULE_TIMEZONE") or "").strip() or "Asia/Shanghai"
+        try:
+            ZoneInfo(tz_name)
+        except Exception:
+            raise ValueError(f"无效的时区：{tz_name}（示例：Asia/Shanghai）")
+
+        traffic_threshold_gb = _env_parse_float(parsed, "TRAFFIC_THRESHOLD_GB", 188.0, 1.0)
+        verify_timeout_seconds = _env_parse_int(parsed, "VERIFY_TIMEOUT_SECONDS", 600, 30, 3600)
+        poll_seconds = _env_parse_int(parsed, "STATE_POLL_SECONDS", 15, 5, 120)
+        dns_grace_seconds = _env_parse_int(parsed, "DNS_GRACE_SECONDS", 180, 0, 3600)
+        healthcheck_port = _env_parse_int(parsed, "HEALTHCHECK_PORT", 0, 0, 65535)
+        healthcheck_timeout_seconds = _env_parse_int(parsed, "HEALTHCHECK_TIMEOUT_SECONDS", 5, 1, 60)
+
         cf_enabled = bool(
             parsed.get("CLOUDFLARE_API_TOKEN")
             and parsed.get("CLOUDFLARE_ZONE_ID")
@@ -775,14 +920,14 @@ class Database:
             {
                 "name": group_name.strip() or "默认轮换组",
                 "enabled": True,
-                "timezone": parsed.get("SCHEDULE_TIMEZONE", "Asia/Shanghai"),
+                "timezone": tz_name,
                 "schedule_mode": "time_rules",
-                "default_traffic_threshold_gb": float(parsed.get("TRAFFIC_THRESHOLD_GB", 188)),
-                "verify_timeout_seconds": int(parsed.get("VERIFY_TIMEOUT_SECONDS", 600)),
-                "poll_seconds": int(parsed.get("STATE_POLL_SECONDS", 15)),
-                "dns_grace_seconds": int(parsed.get("DNS_GRACE_SECONDS", 180)),
-                "healthcheck_port": int(parsed.get("HEALTHCHECK_PORT", 0)),
-                "healthcheck_timeout_seconds": int(parsed.get("HEALTHCHECK_TIMEOUT_SECONDS", 5)),
+                "default_traffic_threshold_gb": traffic_threshold_gb,
+                "verify_timeout_seconds": verify_timeout_seconds,
+                "poll_seconds": poll_seconds,
+                "dns_grace_seconds": dns_grace_seconds,
+                "healthcheck_port": healthcheck_port,
+                "healthcheck_timeout_seconds": healthcheck_timeout_seconds,
                 "cloudflare_enabled": cf_enabled,
                 "cloudflare_api_token": parsed.get("CLOUDFLARE_API_TOKEN", ""),
                 "cloudflare_zone_id": parsed.get("CLOUDFLARE_ZONE_ID", ""),
@@ -795,7 +940,7 @@ class Database:
         self.create_account(
             group["id"],
             {
-                "label": parsed.get("ALIYUN_A_LABEL", "账号A"),
+                "label": (parsed.get("ALIYUN_A_LABEL") or "").strip() or "账号A",
                 "enabled": True,
                 "priority": 1,
                 "access_key_id": parsed["ALIYUN_A_ACCESS_KEY_ID"],
@@ -817,7 +962,7 @@ class Database:
         self.create_account(
             group["id"],
             {
-                "label": parsed.get("ALIYUN_B_LABEL", "账号B"),
+                "label": (parsed.get("ALIYUN_B_LABEL") or "").strip() or "账号B",
                 "enabled": True,
                 "priority": 2,
                 "access_key_id": parsed["ALIYUN_B_ACCESS_KEY_ID"],

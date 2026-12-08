@@ -14,9 +14,16 @@ Supports:
 
 from __future__ import annotations
 
+import logging
+import re
 from dataclasses import dataclass
 from datetime import date, datetime
 from typing import Any, Dict, List, Optional, Set, Tuple
+
+LOG = logging.getLogger("cdt_panel.schedule")
+
+_HHMM_RE = re.compile(r"^([0-9]{1,2}):([0-9]{2})$")
+_INT_RE = re.compile(r"^[0-9]+$")
 
 
 @dataclass(frozen=True)
@@ -36,14 +43,23 @@ class RotationDecision:
     shift_label: str = ""
 
 
+def _parse_int_token(token: str, field_label: str, min_val: int, max_val: int) -> int:
+    if not _INT_RE.match(token):
+        raise ValueError(f"{field_label}包含无效项: {token!r}")
+    value = int(token)
+    if not (min_val <= value <= max_val):
+        raise ValueError(f"{field_label}数值超出范围({min_val}-{max_val}): {token!r}")
+    return value
+
+
 def parse_hhmm(value: str) -> int:
-    text = (value or "").strip()
-    if text == "24:00":
-        return 24 * 60
-    parts = text.split(":")
-    if len(parts) != 2:
+    if not isinstance(value, str):
         raise ValueError(f"时间格式无效: {value!r}，应为 HH:MM")
-    hour, minute = int(parts[0]), int(parts[1])
+    text = value.strip()
+    match = _HHMM_RE.match(text)
+    if not match:
+        raise ValueError(f"时间格式无效: {value!r}，应为 HH:MM")
+    hour, minute = int(match.group(1)), int(match.group(2))
     if hour == 24 and minute == 0:
         return 24 * 60
     if not (0 <= hour <= 23 and 0 <= minute <= 59):
@@ -52,46 +68,77 @@ def parse_hhmm(value: str) -> int:
 
 
 def parse_weekdays(spec: str) -> Set[int]:
-    text = (spec or "*").strip()
-    if not text or text == "*":
+    if not isinstance(spec, str):
+        raise ValueError(f"星期规则格式无效: {spec!r}")
+    text = spec.strip()
+    if not text:
+        raise ValueError("星期规则不能为空，请填写 * 或 1-7 的数字/区间")
+    if text == "*":
         return {1, 2, 3, 4, 5, 6, 7}
     days: Set[int] = set()
-    for part in text.split(","):
-        part = part.strip()
+    for raw_part in text.split(","):
+        part = raw_part.strip()
         if not part:
-            continue
+            raise ValueError(f"星期规则包含空项: {spec!r}")
         if "-" in part:
-            a, b = part.split("-", 1)
-            for d in range(int(a), int(b) + 1):
-                if 1 <= d <= 7:
-                    days.add(d)
+            bounds = part.split("-")
+            if len(bounds) != 2:
+                raise ValueError(f"星期区间格式无效: {part!r}")
+            lo = _parse_int_token(bounds[0].strip(), "星期规则", 1, 7)
+            hi = _parse_int_token(bounds[1].strip(), "星期规则", 1, 7)
+            if lo > hi:
+                raise ValueError(f"星期区间起始值不能大于结束值: {part!r}")
+            days.update(range(lo, hi + 1))
         else:
-            d = int(part)
-            if 1 <= d <= 7:
-                days.add(d)
-    return days or {1, 2, 3, 4, 5, 6, 7}
+            days.add(_parse_int_token(part, "星期规则", 1, 7))
+    return days
+
+
+def parse_days_of_month(spec: str) -> Set[int]:
+    if not isinstance(spec, str):
+        raise ValueError(f"日期规则格式无效: {spec!r}")
+    text = spec.strip().lower()
+    if not text:
+        raise ValueError("日期规则不能为空，请填写 *、odd、even 或 1-31 的数字/区间")
+    if text == "*":
+        return set(range(1, 32))
+    if text == "odd":
+        return {d for d in range(1, 32) if d % 2 == 1}
+    if text == "even":
+        return {d for d in range(1, 32) if d % 2 == 0}
+    days: Set[int] = set()
+    for raw_part in text.split(","):
+        part = raw_part.strip()
+        if not part:
+            raise ValueError(f"日期规则包含空项: {spec!r}")
+        if "-" in part:
+            bounds = part.split("-")
+            if len(bounds) != 2:
+                raise ValueError(f"日期区间格式无效: {part!r}")
+            lo = _parse_int_token(bounds[0].strip(), "日期规则", 1, 31)
+            hi = _parse_int_token(bounds[1].strip(), "日期规则", 1, 31)
+            if lo > hi:
+                raise ValueError(f"日期区间起始值不能大于结束值: {part!r}")
+            days.update(range(lo, hi + 1))
+        else:
+            days.add(_parse_int_token(part, "日期规则", 1, 31))
+    return days
 
 
 def day_of_month_matches(spec: str, day: int) -> bool:
-    text = (spec or "*").strip().lower()
-    if not text or text == "*":
-        return True
-    if text == "odd":
-        return day % 2 == 1
-    if text == "even":
-        return day % 2 == 0
-    for part in text.split(","):
-        part = part.strip()
-        if not part:
-            continue
-        if "-" in part:
-            lo_s, hi_s = part.split("-", 1)
-            if int(lo_s) <= day <= int(hi_s):
-                return True
-        else:
-            if int(part) == day:
-                return True
-    return False
+    return day in parse_days_of_month(spec)
+
+
+def validate_schedule_rule(rule: Dict[str, Any]) -> None:
+    """Validate a schedule rule dictionary, raising a clear ValueError if invalid."""
+    if not isinstance(rule, dict):
+        raise ValueError("班次规则格式无效")
+    parse_hhmm(rule.get("start_time", ""))
+    parse_hhmm(rule.get("end_time", ""))
+    weekdays = rule.get("weekdays", "1,2,3,4,5,6,7")
+    parse_weekdays("1,2,3,4,5,6,7" if weekdays is None else weekdays)
+    dom = rule.get("days_of_month", "*")
+    parse_days_of_month("*" if dom is None else dom)
 
 
 def schedule_rule_matches(rule: Dict[str, Any], now: datetime) -> bool:
@@ -99,30 +146,30 @@ def schedule_rule_matches(rule: Dict[str, Any], now: datetime) -> bool:
     start_m = parse_hhmm(rule.get("start_time", "00:00"))
     end_m = parse_hhmm(rule.get("end_time", "24:00"))
     weekdays = parse_weekdays(rule.get("weekdays", "1,2,3,4,5,6,7"))
-    dom_spec = rule.get("days_of_month", "*")
+    dom_days = parse_days_of_month(rule.get("days_of_month", "*"))
 
     now_m = now.hour * 60 + now.minute
     iso_weekday = now.isoweekday()  # 1=Mon..7=Sun
 
     if start_m == end_m:
         # Treat equal start/end (e.g. 00:00-00:00) as full 24h window.
-        return iso_weekday in weekdays and day_of_month_matches(dom_spec, now.day)
+        return iso_weekday in weekdays and now.day in dom_days
 
     if start_m < end_m:
         # Standard same-day window [start_m, end_m)
         if not (start_m <= now_m < end_m):
             return False
-        return iso_weekday in weekdays and day_of_month_matches(dom_spec, now.day)
+        return iso_weekday in weekdays and now.day in dom_days
 
     # Overnight window (e.g. 22:00 -> 06:00):
     # - From 22:00 to 23:59, check today's weekday/day.
     # - From 00:00 to 05:59, check yesterday's weekday/day because shift started yesterday.
     if now_m >= start_m:
-        return iso_weekday in weekdays and day_of_month_matches(dom_spec, now.day)
+        return iso_weekday in weekdays and now.day in dom_days
     if now_m < end_m:
         prev_dt = now.fromordinal(now.toordinal() - 1)
         prev_weekday = prev_dt.isoweekday()
-        return prev_weekday in weekdays and day_of_month_matches(dom_spec, prev_dt.day)
+        return prev_weekday in weekdays and prev_dt.day in dom_days
     return False
 
 
@@ -182,7 +229,13 @@ def resolve_preferred_account(
                         )
                     )
                     break
-            except ValueError:
+            except ValueError as exc:
+                LOG.warning(
+                    "跳过无效班次规则 (account=%s, rule_id=%s): %s",
+                    acc.get("label") or acc.get("id"),
+                    rule.get("id", "-"),
+                    exc,
+                )
                 continue
 
     if matched_candidates:

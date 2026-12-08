@@ -3,13 +3,16 @@
 from __future__ import annotations
 
 import logging
+import re
 import sqlite3
 from contextlib import asynccontextmanager
+from datetime import date
 from pathlib import Path
 from typing import Any, Dict, List, Optional
+from zoneinfo import ZoneInfo
 
 from fastapi import Depends, FastAPI, HTTPException, Query, Request, Response
-from fastapi.responses import FileResponse, JSONResponse
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
@@ -26,6 +29,7 @@ from .logging_setup import (
     tail_log_file,
 )
 from .notifier import send_telegram_message
+from .schedule import validate_schedule_rule
 from .scheduler import PanelScheduler
 from .security import SecretBox
 from .templates import list_templates, reset_templates, safe_render, sample_variables, save_custom_templates
@@ -43,6 +47,11 @@ STATIC_DIR = Path(__file__).resolve().parent / "static"
 class AuthPayload(BaseModel):
     username: str = Field(min_length=1, max_length=64)
     password: str = Field(min_length=6, max_length=128)
+
+
+class LoginPayload(BaseModel):
+    username: str = Field(min_length=1, max_length=64)
+    password: str = Field(min_length=1, max_length=128)
 
 
 class ChangePasswordPayload(BaseModel):
@@ -69,11 +78,11 @@ class GroupPayload(BaseModel):
     round_robin_anchor: str = "2026-01-01"
     check_interval_seconds: int = Field(default=60, ge=15, le=3600)
     verify_timeout_seconds: int = Field(default=600, ge=30, le=3600)
-    poll_seconds: int = Field(default=15, ge=5, le=120)
+    poll_seconds: Optional[int] = Field(default=None, ge=5, le=120)
     default_traffic_threshold_gb: float = Field(default=188.0, ge=1.0)
     dns_grace_seconds: int = Field(default=180, ge=0, le=3600)
     healthcheck_port: int = Field(default=0, ge=0, le=65535)
-    healthcheck_timeout_seconds: int = Field(default=5, ge=1, le=60)
+    healthcheck_timeout_seconds: Optional[int] = Field(default=None, ge=1, le=60)
     cloudflare_enabled: bool = False
     cloudflare_api_token: Optional[str] = None
     cloudflare_zone_id: str = ""
@@ -128,6 +137,46 @@ class TemplatePreviewPayload(BaseModel):
     send: bool = False
 
 
+def _validate_group_payload(payload: GroupPayload) -> None:
+    if not payload.name.strip():
+        raise HTTPException(status_code=400, detail="轮换组名称不能为空")
+    if payload.schedule_mode not in {"time_rules", "round_robin_days"}:
+        raise HTTPException(status_code=400, detail="排班模式无效")
+    tz_text = payload.timezone.strip()
+    if not tz_text:
+        raise HTTPException(
+            status_code=400,
+            detail=f"无效的时区：{payload.timezone}（示例：Asia/Shanghai）",
+        )
+    try:
+        ZoneInfo(tz_text)
+    except Exception:
+        raise HTTPException(
+            status_code=400,
+            detail=f"无效的时区：{payload.timezone}（示例：Asia/Shanghai）",
+        )
+    try:
+        date.fromisoformat(payload.round_robin_anchor.strip())
+    except ValueError:
+        raise HTTPException(status_code=400, detail="起始日期格式无效，应为 YYYY-MM-DD")
+
+
+def _validate_account_payload(payload: AccountPayload) -> None:
+    if not payload.label.strip():
+        raise HTTPException(status_code=400, detail="账号名称不能为空")
+    if not payload.access_key_id.strip():
+        raise HTTPException(status_code=400, detail="AccessKey ID 不能为空")
+    if not payload.region_id.strip():
+        raise HTTPException(status_code=400, detail="地域 Region ID 不能为空")
+    if not payload.instance_id.strip():
+        raise HTTPException(status_code=400, detail="ECS 实例 ID 不能为空")
+    for rule in payload.schedules:
+        try:
+            validate_schedule_rule(rule.model_dump())
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+
+
 # ---------- App Factory ----------
 
 
@@ -146,6 +195,10 @@ def create_app(
 
     # Seed admin from env vars if configured and no admin exists yet
     if not db.has_admin() and cfg.admin_password_env:
+        if len(cfg.admin_password_env) < 6:
+            LOG.warning(
+                "环境变量 CDT_ADMIN_PASSWORD 长度不足 6 位，建议尽快在面板中修改为至少 6 位密码"
+            )
         db.set_admin_credentials(cfg.admin_username_env or "admin", cfg.admin_password_env)
         LOG.info("已根据环境变量初始化管理员账号: %s", cfg.admin_username_env or "admin")
 
@@ -200,8 +253,11 @@ def create_app(
     def auth_setup(payload: AuthPayload, response: Response) -> Dict[str, Any]:
         if db.has_admin():
             raise HTTPException(status_code=400, detail="管理员已初始化，请直接登录")
-        db.set_admin_credentials(payload.username, payload.password)
-        token = secret_box.sign_session({"username": payload.username.strip()})
+        username = payload.username.strip()
+        if not username:
+            raise HTTPException(status_code=400, detail="用户名不能为空")
+        db.set_admin_credentials(username, payload.password)
+        token = secret_box.sign_session({"username": username})
         response.set_cookie(
             SESSION_COOKIE,
             token,
@@ -209,14 +265,15 @@ def create_app(
             samesite="lax",
             max_age=86400 * 7,
         )
-        LOG.info("已完成面板管理员初始化: %s", payload.username.strip())
-        return {"ok": True, "username": payload.username.strip()}
+        LOG.info("已完成面板管理员初始化: %s", username)
+        return {"ok": True, "username": username}
 
     @app.post("/api/auth/login")
-    def auth_login(payload: AuthPayload, response: Response) -> Dict[str, Any]:
+    def auth_login(payload: LoginPayload, response: Response) -> Dict[str, Any]:
         if not db.verify_admin(payload.username, payload.password):
             raise HTTPException(status_code=401, detail="用户名或密码错误")
-        token = secret_box.sign_session({"username": payload.username.strip()})
+        username = payload.username.strip()
+        token = secret_box.sign_session({"username": username})
         response.set_cookie(
             SESSION_COOKIE,
             token,
@@ -224,7 +281,7 @@ def create_app(
             samesite="lax",
             max_age=86400 * 7,
         )
-        return {"ok": True, "username": payload.username.strip()}
+        return {"ok": True, "username": username}
 
     @app.post("/api/auth/logout")
     def auth_logout(response: Response) -> Dict[str, Any]:
@@ -296,6 +353,7 @@ def create_app(
 
     @app.post("/api/groups")
     def create_group(payload: GroupPayload, _: Dict[str, Any] = Depends(require_auth)) -> Dict[str, Any]:
+        _validate_group_payload(payload)
         try:
             group = db.create_group(payload.model_dump())
         except sqlite3.IntegrityError:
@@ -323,6 +381,7 @@ def create_app(
         payload: GroupPayload,
         _: Dict[str, Any] = Depends(require_auth),
     ) -> Dict[str, Any]:
+        _validate_group_payload(payload)
         try:
             group = db.update_group(group_id, payload.model_dump())
         except sqlite3.IntegrityError:
@@ -356,16 +415,38 @@ def create_app(
         if not group:
             raise HTTPException(status_code=404, detail="轮换组不存在")
         if payload.account_id is not None:
-            valid_ids = {a["id"] for a in group["accounts"]}
-            if payload.account_id not in valid_ids:
+            target_acc = next((a for a in group["accounts"] if a["id"] == payload.account_id), None)
+            if not target_acc:
                 raise HTTPException(status_code=400, detail="指定账号不属于该轮换组")
+            if not target_acc["enabled"]:
+                raise HTTPException(status_code=400, detail="无法锁定已禁用的账号，请先启用该账号")
         updated = db.set_group_manual_active(group_id, payload.account_id)
+        triggered = False
         if payload.run_immediately:
-            scheduler.trigger_group_now(group_id, trigger="manual")
-        return {"ok": True, "group": updated}
+            triggered = scheduler.trigger_group_now(group_id, trigger="manual")
+            if payload.account_id is not None:
+                message = (
+                    "已切换并锁定"
+                    if triggered
+                    else "已保存锁定状态，该轮换组当前正在巡检中，将在本轮结束后生效"
+                )
+            else:
+                message = (
+                    "已恢复自动轮换"
+                    if triggered
+                    else "已恢复自动轮换，该轮换组当前正在巡检中，将在本轮结束后生效"
+                )
+        else:
+            message = "已保存锁定状态" if payload.account_id is not None else "已恢复自动轮换"
+        return {"ok": True, "group": updated, "triggered": triggered, "message": message}
 
     @app.post("/api/groups/{group_id}/auto-split")
     def auto_split_schedules(group_id: int, _: Dict[str, Any] = Depends(require_auth)) -> Dict[str, Any]:
+        existing = db.get_group(group_id)
+        if not existing:
+            raise HTTPException(status_code=404, detail="轮换组不存在")
+        if not any(a["enabled"] for a in existing["accounts"]):
+            raise HTTPException(status_code=400, detail="组内没有启用的账号，无法均分时段")
         group = db.auto_split_group_schedules(group_id)
         if not group:
             raise HTTPException(status_code=404, detail="轮换组不存在")
@@ -427,7 +508,8 @@ def create_app(
     ) -> Dict[str, Any]:
         if not db.get_group(group_id):
             raise HTTPException(status_code=404, detail="轮换组不存在")
-        if not payload.access_key_secret:
+        _validate_account_payload(payload)
+        if not (payload.access_key_secret or "").strip():
             raise HTTPException(status_code=400, detail="新建账号必须填写 AccessKey Secret")
         return db.create_account(group_id, payload.model_dump())
 
@@ -437,6 +519,7 @@ def create_app(
         payload: AccountPayload,
         _: Dict[str, Any] = Depends(require_auth),
     ) -> Dict[str, Any]:
+        _validate_account_payload(payload)
         updated = db.update_account(account_id, payload.model_dump())
         if not updated:
             raise HTTPException(status_code=404, detail="账号不存在")
@@ -619,7 +702,9 @@ def create_app(
     def index():
         index_html = STATIC_DIR / "index.html"
         if index_html.exists():
-            return FileResponse(str(index_html))
+            html_text = index_html.read_text(encoding="utf-8")
+            html_text = re.sub(r'\?v=[^"\']+', lambda _: f"?v={__version__}", html_text)
+            return HTMLResponse(content=html_text, headers={"Cache-Control": "no-cache"})
         return JSONResponse({"app": APP_NAME, "version": __version__})
 
     return app

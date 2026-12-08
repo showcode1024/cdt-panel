@@ -134,9 +134,15 @@ class PanelUpdater:
             if channel == "main":
                 data = _github_get_json(f"https://api.github.com/repos/{repo}/commits/main")
                 remote_sha = str(data.get("sha", ""))[:7]
+                install_mode = self.detect_install_mode()
                 local_sha = self._current_git_sha()
+                if not local_sha and install_mode == "tarball":
+                    local_sha = self.db.get_setting("updater_last_sha", "").strip()[:7]
                 latest_version = f"main@{remote_sha}" if remote_sha else None
-                has_update = bool(remote_sha and local_sha and remote_sha != local_sha)
+                if local_sha:
+                    has_update = bool(remote_sha and remote_sha != local_sha)
+                else:
+                    has_update = bool(remote_sha and install_mode == "tarball")
                 commit_info = data.get("commit") or {}
                 release_name = (commit_info.get("message") or "").splitlines()[0]
                 release_notes = commit_info.get("message") or ""
@@ -201,6 +207,18 @@ class PanelUpdater:
 
         try:
             info = self.check_for_updates()
+            if info.get("last_error"):
+                err_msg = f"检查更新失败，已中止更新: {info['last_error']}"
+                LOG.error(err_msg)
+                self.db.record_event(
+                    group_id=None,
+                    group_name="系统更新",
+                    level="ERROR",
+                    event_type="self_update_failed",
+                    summary="CDT Panel 自动更新已中止",
+                    detail=err_msg,
+                )
+                return {"ok": False, "message": err_msg}
             repo = info["github_repo"]
             channel = info["update_channel"]
             target_tag = info.get("latest_version") or ""
@@ -211,6 +229,10 @@ class PanelUpdater:
             else:
                 tarball_url = info.get("tarball_url") or f"https://api.github.com/repos/{repo}/tarball/main"
                 self._update_via_tarball(tarball_url)
+                if channel == "main" and target_tag.startswith("main@"):
+                    target_sha = target_tag.split("@", 1)[1].strip()
+                    if target_sha:
+                        self.db.set_setting("updater_last_sha", target_sha)
 
             req_after = self._read_requirements_hash()
             if req_before != req_after:
@@ -295,34 +317,102 @@ class PanelUpdater:
             raw = resp.read()
 
         with tempfile.TemporaryDirectory(prefix="cdt-panel-upd-") as tmp:
-            tmp_path = Path(tmp)
+            tmp_resolved = Path(tmp).resolve()
             with tarfile.open(fileobj=io.BytesIO(raw), mode="r:gz") as tar:
-                tar.extractall(path=tmp_path)
-            extracted_dirs = [p for p in tmp_path.iterdir() if p.is_dir()]
+                members = tar.getmembers()
+                for member in members:
+                    if member.isdev() or member.isfifo():
+                        raise RuntimeError(f"更新包包含不支持的特殊文件: {member.name}")
+                    if member.name.startswith(("/", "\\")) or Path(member.name).is_absolute():
+                        raise RuntimeError(f"更新包包含非法绝对路径: {member.name}")
+                    dest_path = (tmp_resolved / member.name).resolve()
+                    if not dest_path.is_relative_to(tmp_resolved):
+                        raise RuntimeError(f"更新包包含越界路径: {member.name}")
+                    if member.issym():
+                        if member.linkname.startswith(("/", "\\")) or Path(member.linkname).is_absolute():
+                            raise RuntimeError(f"更新包包含非法符号链接: {member.name} -> {member.linkname}")
+                        link_target = (dest_path.parent / member.linkname).resolve()
+                        if not link_target.is_relative_to(tmp_resolved):
+                            raise RuntimeError(f"更新包包含越界符号链接: {member.name} -> {member.linkname}")
+                    elif member.islnk():
+                        if member.linkname.startswith(("/", "\\")) or Path(member.linkname).is_absolute():
+                            raise RuntimeError(f"更新包包含非法硬链接: {member.name} -> {member.linkname}")
+                        link_target = (tmp_resolved / member.linkname).resolve()
+                        if not link_target.is_relative_to(tmp_resolved):
+                            raise RuntimeError(f"更新包包含越界硬链接: {member.name} -> {member.linkname}")
+                if hasattr(tarfile, "tar_filter"):
+                    tar.extractall(path=tmp_resolved, members=members, filter="tar")
+                else:
+                    tar.extractall(path=tmp_resolved, members=members)
+
+            extracted_dirs = [p for p in tmp_resolved.iterdir() if p.is_dir()]
             if not extracted_dirs:
                 raise RuntimeError("更新包解压目录为空")
             src_root = extracted_dirs[0]
 
-            # Overwrite code files only; preserve data/ and .env
+            # Overwrite code files only; preserve data/ and .env, with rollback on failure
             preserve = {"data", ".env", ".venv", "venv"}
-            for item in src_root.iterdir():
-                if item.name in preserve:
-                    continue
-                dest = self.root_dir / item.name
-                if item.is_dir():
-                    if dest.exists():
-                        shutil.rmtree(dest)
-                    shutil.copytree(item, dest)
-                else:
-                    shutil.copy2(item, dest)
+            backup_dir = self.root_dir / f".cdt-update-backup-{os.getpid()}-{int(time.time() * 1000)}"
+            backup_dir.mkdir(parents=True, exist_ok=True)
+            replaced: list[Tuple[Path, Optional[Path]]] = []
+            try:
+                for item in src_root.iterdir():
+                    if item.name in preserve or item.name.startswith(".cdt-update-backup-"):
+                        continue
+                    dest = self.root_dir / item.name
+                    backup_path: Optional[Path] = None
+                    if dest.exists() or dest.is_symlink():
+                        backup_path = backup_dir / item.name
+                        shutil.move(str(dest), str(backup_path))
+                    replaced.append((dest, backup_path))
+                    if item.is_dir() and not item.is_symlink():
+                        shutil.copytree(item, dest, symlinks=True)
+                    else:
+                        shutil.copy2(item, dest, follow_symlinks=False)
+            except Exception:
+                for dest, backup_path in reversed(replaced):
+                    try:
+                        if dest.is_symlink() or dest.is_file():
+                            dest.unlink(missing_ok=True)
+                        elif dest.is_dir():
+                            shutil.rmtree(dest)
+                    except Exception as cleanup_exc:
+                        LOG.warning("回滚清理新文件失败 (%s): %s", dest, cleanup_exc)
+                    if backup_path is not None and (backup_path.exists() or backup_path.is_symlink()):
+                        try:
+                            shutil.move(str(backup_path), str(dest))
+                        except Exception as restore_exc:
+                            LOG.error("回滚恢复备份失败 (%s): %s", dest, restore_exc)
+                shutil.rmtree(backup_dir, ignore_errors=True)
+                raise
+            else:
+                shutil.rmtree(backup_dir, ignore_errors=True)
 
     @staticmethod
     def _schedule_restart() -> None:
         def _restart() -> None:
             time.sleep(1.5)
             # Under systemd (INVOCATION_ID present), exiting cleanly lets systemd Restart=always
-            # bring up the fresh process cleanly. Otherwise re-exec in place.
+            # bring up the fresh process cleanly.
             if os.getenv("INVOCATION_ID"):
+                os._exit(0)
+            if os.name == "nt":
+                # On Windows, os.execv spawns a child while the parent still holds the port.
+                # Launch a detached helper that waits briefly for this process to exit first.
+                helper_code = (
+                    "import subprocess, sys, time; "
+                    "time.sleep(1.5); "
+                    "subprocess.Popen(sys.argv[2:], cwd=sys.argv[1], close_fds=True)"
+                )
+                creationflags = (
+                    getattr(subprocess, "DETACHED_PROCESS", 0)
+                    | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+                )
+                subprocess.Popen(
+                    [sys.executable, "-c", helper_code, os.getcwd(), sys.executable, *sys.argv],
+                    close_fds=True,
+                    creationflags=creationflags,
+                )
                 os._exit(0)
             os.execv(sys.executable, [sys.executable, *sys.argv])
 

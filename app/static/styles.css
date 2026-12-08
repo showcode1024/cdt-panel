@@ -715,8 +715,16 @@ summary:focus-visible {
   border-bottom-left-radius: var(--radius-card);
   border-bottom-right-radius: var(--radius-card);
 }
-.account-row.is-disabled {
+.account-row.is-disabled .acc-primary,
+.account-row.is-disabled .acc-net,
+.account-row.is-disabled .acc-traffic,
+.account-row.is-disabled .row-actions > button {
   opacity: 0.48;
+}
+.account-row:has(details.menu[open]),
+.group-head:has(details.menu[open]) {
+  position: relative;
+  z-index: 30;
 }
 
 .acc-primary {
@@ -758,6 +766,14 @@ summary:focus-visible {
 .acc-sub-mono {
   font-size: 12px;
   color: var(--text-3);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.acc-error-text {
+  font-size: 11.5px;
+  line-height: 1.35;
+  color: var(--red-text);
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
@@ -1338,6 +1354,36 @@ summary:focus-visible {
   font-weight: 600;
   color: var(--text-2);
   padding-left: 2px;
+}
+.inline-clear-btn {
+  display: inline-flex;
+  align-items: center;
+  margin-left: 6px;
+  padding: 1px 8px;
+  border: none;
+  border-radius: 999px;
+  background: var(--red-tint);
+  color: var(--red-text);
+  font-family: inherit;
+  font-size: 11px;
+  font-weight: 600;
+  line-height: 1.45;
+  cursor: pointer;
+  vertical-align: middle;
+  transition: background-color 0.14s var(--ease-ios), color 0.14s var(--ease-ios), transform 0.1s var(--ease-ios);
+}
+.inline-clear-btn:hover {
+  background: var(--red-tint-hover);
+}
+.inline-clear-btn:active {
+  transform: scale(0.95);
+}
+.inline-clear-btn.is-undo {
+  background: var(--blue-tint);
+  color: var(--blue-text);
+}
+.inline-clear-btn.is-undo:hover {
+  background: var(--blue-tint-hover);
 }
 
 input[type="text"],

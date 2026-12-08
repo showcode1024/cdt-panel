@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import logging
 import os
+import re
 import threading
 from collections import deque
 from datetime import datetime, timezone
@@ -19,6 +20,10 @@ from pathlib import Path
 from typing import Any, Deque, Dict, List, Optional
 
 from .config import RuntimeConfig
+
+_LOG_LINE_RE = re.compile(
+    r"^(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}) \[(DEBUG|INFO|WARNING|ERROR|CRITICAL)\] ([^:]+): (.*)$"
+)
 
 
 class RingBufferHandler(logging.Handler):
@@ -64,6 +69,10 @@ class RingBufferHandler(logging.Handler):
                 if needle in item["message"].lower() or needle in item["logger"].lower()
             ]
         return items[-max(1, min(limit, 1000)) :]
+
+    def has_entries(self) -> bool:
+        with self._lock:
+            return bool(self._records)
 
     def clear(self) -> None:
         with self._lock:
@@ -134,7 +143,7 @@ def tail_log_file(
     limit: int = 200,
 ) -> List[Dict[str, Any]]:
     """Return recent logs from ring buffer, falling back to file tail after restart."""
-    if _RING_HANDLER is not None:
+    if _RING_HANDLER is not None and _RING_HANDLER.has_entries():
         records = _RING_HANDLER.query(level=level, search=search, limit=limit)
         if records or not _LOG_FILE or not _LOG_FILE.exists():
             return records
@@ -144,31 +153,44 @@ def tail_log_file(
 
     lvl = level.upper() if level and level.upper() != "ALL" else None
     needle = search.lower().strip() if search else None
-    result: List[Dict[str, Any]] = []
     try:
-        with _LOG_FILE.open("r", encoding="utf-8", errors="replace") as fh:
-            # Read at most last 256KB for fast tailing.
+        with _LOG_FILE.open("rb") as fh:
+            # Read at most last 256KB for fast tailing without splitting UTF-8 or lines.
             fh.seek(0, os.SEEK_END)
             size = fh.tell()
-            fh.seek(max(0, size - 256 * 1024))
-            lines = fh.read().splitlines()
+            if size > 256 * 1024:
+                fh.seek(size - 256 * 1024)
+                fh.readline()
+            else:
+                fh.seek(0)
+            lines = fh.read().decode("utf-8", errors="replace").splitlines()
     except OSError:
         return []
 
+    entries: List[Dict[str, Any]] = []
     for line in lines:
-        if not line.strip():
-            continue
-        parsed_level = "INFO"
-        for cand in ("ERROR", "WARNING", "INFO", "DEBUG", "CRITICAL"):
-            if f"[{cand}]" in line:
-                parsed_level = cand
-                break
-        if lvl and parsed_level != lvl:
-            continue
-        if needle and needle not in line.lower():
-            continue
-        result.append({"ts": line[:19], "level": parsed_level, "logger": "file", "message": line})
-    return result[-max(1, min(limit, 1000)) :]
+        match = _LOG_LINE_RE.match(line)
+        if match:
+            entries.append(
+                {
+                    "ts": match.group(1),
+                    "level": match.group(2),
+                    "logger": match.group(3),
+                    "message": match.group(4),
+                }
+            )
+        elif entries:
+            entries[-1]["message"] += "\n" + line
+
+    if lvl:
+        entries = [item for item in entries if item["level"] == lvl]
+    if needle:
+        entries = [
+            item
+            for item in entries
+            if needle in item["message"].lower() or needle in item["logger"].lower()
+        ]
+    return entries[-max(1, min(limit, 1000)) :]
 
 
 def get_log_stats() -> Dict[str, Any]:

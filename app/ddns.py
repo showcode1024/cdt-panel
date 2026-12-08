@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import http.client
 import json
 import logging
 import urllib.error
@@ -20,6 +21,7 @@ class DdnsResult:
     ip: Optional[str]
     detail: str
     dns_ttl_seconds: Optional[int] = None
+    proxied: bool = False
 
 
 def _http_json(
@@ -39,7 +41,7 @@ def _http_json(
         raw = exc.read().decode("utf-8", errors="replace")
         LOG.error("Cloudflare %s HTTP %s: %s", method, exc.code, raw[:300])
         raise RuntimeError(f"Cloudflare HTTP {exc.code}: {raw[:200]}") from exc
-    except (urllib.error.URLError, TimeoutError) as exc:
+    except (urllib.error.URLError, TimeoutError, http.client.HTTPException, OSError) as exc:
         LOG.error("Cloudflare %s transport failed: %s", method, exc)
         raise RuntimeError(f"Cloudflare 网络错误: {exc}") from exc
 
@@ -77,7 +79,11 @@ def sync_cloudflare_a_record(
         if not current.get("success"):
             return DdnsResult(False, "failed", public_ip, f"读取记录失败: {current.get('errors')}")
         record = current.get("result") or {}
-        if record.get("type") != "A" or record.get("name", "").rstrip(".") != record_name.rstrip("."):
+        if (
+            record.get("type") != "A"
+            or (record.get("name") or "").strip().rstrip(".").lower()
+            != record_name.strip().rstrip(".").lower()
+        ):
             return DdnsResult(
                 False,
                 "failed",
@@ -88,15 +94,26 @@ def sync_cloudflare_a_record(
             configured_ttl = int(record.get("ttl", 0) or 0)
         except (TypeError, ValueError):
             configured_ttl = 0
-        effective_ttl = 300 if configured_ttl == 1 else configured_ttl
+        is_proxied = bool(record.get("proxied"))
+        if is_proxied:
+            effective_ttl = 0
+        else:
+            effective_ttl = 300 if configured_ttl == 1 else configured_ttl
 
         if record.get("content") == public_ip:
             LOG.debug("Cloudflare %s 已是 %s", record_name, public_ip)
-            return DdnsResult(True, "unchanged", public_ip, "A 记录已是当前 IP", effective_ttl)
+            return DdnsResult(
+                True,
+                "unchanged",
+                public_ip,
+                "A 记录已是当前 IP",
+                effective_ttl,
+                proxied=is_proxied,
+            )
 
         payload: Dict[str, Any] = {
             "type": "A",
-            "name": record_name,
+            "name": record_name.strip().rstrip("."),
             "content": public_ip,
         }
         if "ttl" in record:
@@ -108,8 +125,21 @@ def sync_cloudflare_a_record(
         if not updated.get("success") or (updated.get("result") or {}).get("content") != public_ip:
             return DdnsResult(False, "failed", public_ip, f"更新失败: {updated.get('errors')}")
 
-        LOG.info("Cloudflare DNS 已更新: %s -> %s (TTL=%ss)", record_name, public_ip, effective_ttl)
-        return DdnsResult(True, "updated", public_ip, "Cloudflare A 记录已更新", effective_ttl)
+        LOG.info(
+            "Cloudflare DNS 已更新: %s -> %s (TTL=%ss, proxied=%s)",
+            record_name,
+            public_ip,
+            effective_ttl,
+            is_proxied,
+        )
+        return DdnsResult(
+            True,
+            "updated",
+            public_ip,
+            "Cloudflare A 记录已更新",
+            effective_ttl,
+            proxied=is_proxied,
+        )
     except RuntimeError as exc:
         return DdnsResult(False, "failed", public_ip, str(exc))
 
@@ -134,7 +164,11 @@ def check_cloudflare_record(
         if not current.get("success"):
             return {"ok": False, "detail": f"API 返回错误: {current.get('errors')}"}
         rec = current.get("result") or {}
-        if rec.get("type") != "A" or rec.get("name", "").rstrip(".") != record_name.rstrip("."):
+        if (
+            rec.get("type") != "A"
+            or (rec.get("name") or "").strip().rstrip(".").lower()
+            != record_name.strip().rstrip(".").lower()
+        ):
             return {
                 "ok": False,
                 "detail": f"记录不匹配（实际为 {rec.get('type')} {rec.get('name')}）",

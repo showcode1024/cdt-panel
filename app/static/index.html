@@ -51,7 +51,7 @@
               <rect x="4.5" y="9" width="11" height="7.5" rx="2.5" stroke="currentColor" stroke-width="1.6"/>
               <path d="M7 9V6.8a3 3 0 0 1 6 0V9" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/>
             </svg>
-            <input id="auth-password" type="password" required minlength="6" autocomplete="current-password" />
+            <input id="auth-password" type="password" required autocomplete="current-password" />
             <button type="button" id="btn-toggle-auth-pwd" class="input-trailing-btn" aria-label="显示密码">
               <svg viewBox="0 0 20 20" fill="none" aria-hidden="true">
                 <path d="M2.5 10s2.8-4.8 7.5-4.8 7.5 4.8 7.5 4.8-2.8 4.8-7.5 4.8S2.5 10 2.5 10Z" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round"/>
@@ -301,7 +301,7 @@
             </div>
             <form id="tg-settings-form" class="form-grid form-grid-tg">
               <div class="field">
-                <label for="set-tg-token">Bot Token <span id="set-tg-token-hint" class="mono muted"></span></label>
+                <label for="set-tg-token">Bot Token <span id="set-tg-token-hint" class="mono muted"></span><button type="button" id="btn-clear-global-tg-token" class="inline-clear-btn hidden">清空</button></label>
                 <input id="set-tg-token" type="password" autocomplete="off" />
               </div>
               <div class="field">
@@ -447,7 +447,7 @@
           </div>
           <div class="field">
             <label for="grp-threshold">流量阈值 (GiB)</label>
-            <input id="grp-threshold" type="number" step="0.5" min="1" value="188" />
+            <input id="grp-threshold" type="number" step="any" min="1" value="188" />
           </div>
           <div class="field">
             <label for="grp-schedule-mode">排班模式</label>
@@ -490,7 +490,7 @@
                 <input id="grp-cf-name" type="text" placeholder="ecs.example.com" />
               </div>
               <div class="field">
-                <label for="grp-cf-token">API Token <span id="grp-cf-token-hint" class="mono muted"></span></label>
+                <label for="grp-cf-token">API Token <span id="grp-cf-token-hint" class="mono muted"></span><button type="button" id="btn-clear-cf-token" class="inline-clear-btn hidden">清空</button></label>
                 <input id="grp-cf-token" type="password" autocomplete="off" />
               </div>
               <div class="field">
@@ -529,7 +529,7 @@
               <input id="grp-hc-port" type="number" min="0" max="65535" value="0" />
             </div>
             <div class="field">
-              <label for="grp-tg-token">独立 TG Token <span id="grp-tg-token-hint" class="mono muted"></span></label>
+              <label for="grp-tg-token">独立 TG Token <span id="grp-tg-token-hint" class="mono muted"></span><button type="button" id="btn-clear-tg-token" class="inline-clear-btn hidden">清空</button></label>
               <input id="grp-tg-token" type="password" autocomplete="off" />
             </div>
             <div class="field">
@@ -570,7 +570,7 @@
           </div>
           <div class="field">
             <label for="acc-threshold">流量阈值 (GiB)</label>
-            <input id="acc-threshold" type="number" step="0.5" min="1" placeholder="跟随组" />
+            <input id="acc-threshold" type="number" step="any" min="1" placeholder="跟随组" />
           </div>
           <div class="field field-end">
             <label class="ios-switch">

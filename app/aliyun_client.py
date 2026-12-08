@@ -30,6 +30,10 @@ class InstanceState:
     def stopped_saving(self) -> bool:
         return self.status == "Stopped" and self.stopped_mode == "StopCharging"
 
+    @property
+    def stopped_non_saving(self) -> bool:
+        return self.status == "Stopped" and self.stopped_mode != "StopCharging"
+
 
 def _first_ip(*candidates: Any) -> Optional[str]:
     for candidate in candidates:
@@ -103,6 +107,7 @@ class AliyunAccountClient:
         request.set_version("2021-08-13")
         request.set_action_name("ListCdtInternetTraffic")
         request.set_method("POST")
+        request.set_accept_format("json")
 
         response = self._call_json(request, "ListCdtInternetTraffic")
         details = response.get("TrafficDetails", [])
@@ -115,7 +120,8 @@ class AliyunAccountClient:
         from aliyunsdkecs.request.v20140526 import DescribeInstancesRequest
 
         request = DescribeInstancesRequest.DescribeInstancesRequest()
-        request.set_InstanceIds([self.instance_id])
+        request.set_InstanceIds(json.dumps([self.instance_id]))
+        request.set_accept_format("json")
         try:
             response = self._call_json(request, "DescribeInstances")
         except AliyunApiError as exc:
