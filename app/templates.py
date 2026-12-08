@@ -8,6 +8,7 @@ import re
 from datetime import datetime
 from typing import Any, Dict, List, Optional
 
+from .aliyun_client import MonthlyBill, cdt_traffic_pool_label
 from .db import Database
 
 TEMPLATE_SETTING_KEY = "telegram_templates_json"
@@ -38,6 +39,39 @@ def region_display_name(region_id: str) -> str:
     return REGION_LABELS.get((region_id or "").strip(), region_id or "-")
 
 
+def currency_symbol(currency: str) -> str:
+    code = (currency or "CNY").strip().upper()
+    if code == "CNY":
+        return "¥"
+    if code == "USD":
+        return "$"
+    return f"{code} "
+
+
+def format_bill_summary(bill: Any) -> str:
+    err = getattr(bill, "error", None)
+    if err:
+        return str(err)
+    sym = currency_symbol(str(getattr(bill, "currency", "CNY") or "CNY"))
+    pretax = float(getattr(bill, "pretax_amount", 0.0) or 0.0)
+    balance = getattr(bill, "available_balance", None)
+    if balance is not None:
+        return f"{sym}{pretax:.2f}（余额 {sym}{float(balance):.2f}）"
+    return f"{sym}{pretax:.2f}"
+
+
+def format_bills_summary(accounts: List[Dict[str, Any]], bills: Optional[Dict[int, Any]]) -> str:
+    if not bills:
+        return "未查询"
+    lines: List[str] = []
+    for acc in accounts:
+        aid = acc["id"]
+        if aid not in bills or bills[aid] is None:
+            continue
+        lines.append(f"• {html.escape(str(acc.get('label') or '-'))}：{html.escape(format_bill_summary(bills[aid]))}")
+    return "\n".join(lines) if lines else "未查询"
+
+
 def format_account_blocks(
     accounts: List[Dict[str, Any]],
     traffic: Dict[int, float],
@@ -45,6 +79,7 @@ def format_account_blocks(
     *,
     active_account_id: Optional[int] = None,
     ddns_short: Optional[str] = None,
+    bills: Optional[Dict[int, Any]] = None,
 ) -> str:
     """Format account details into Telegram HTML blocks matching the structured card layout."""
     # Running / active accounts first, then stopped accounts in priority order
@@ -79,6 +114,9 @@ def format_account_blocks(
             mode_suffix = f" ({html.escape(stopped_mode)})" if stopped_mode and stopped_mode != "Not-applicable" else ""
             status_line = f"┃ ⚪ 状态：{html.escape(status or 'Stopped')}{mode_suffix}"
 
+        region_id = str(acc.get("region_id") or "")
+        pool_label = cdt_traffic_pool_label(region_id)
+
         lines = [
             header,
             f"┃ 🏷 别名：{html.escape(str(acc.get('label') or '-'))}",
@@ -89,11 +127,13 @@ def format_account_blocks(
             lines.append(f"┃ ☁️ DDNS：{ddns_short}")
         lines.extend(
             [
-                f"┃ 📍 地域：{html.escape(region_display_name(str(acc.get('region_id') or '')))}",
-                f"┃ 📈 流量：{tr:.2f} GB",
-                status_line,
+                f"┃ 📍 地域：{html.escape(region_display_name(region_id))}",
+                f"┃ 📈 流量：{tr:.2f} GB（{html.escape(pool_label)}）",
             ]
         )
+        if bills and aid in bills and bills[aid] is not None:
+            lines.append(f"┃ 💰 当月账单：{html.escape(format_bill_summary(bills[aid]))}")
+        lines.append(status_line)
         blocks.append("\n".join(lines))
 
     return f"\n\n{DIVIDER}\n\n".join(blocks)
@@ -103,7 +143,7 @@ TEMPLATE_DEFINITIONS: List[Dict[str, Any]] = [
     {
         "key": "handover",
         "label": "换班完成",
-        "variables": ["group", "shift", "active", "handover_note", "ddns", "ddns_short", "context", "time"],
+        "variables": ["group", "shift", "active", "handover_note", "ddns", "ddns_short", "bills", "context", "time"],
         "default": (
             "✅ <b>CDT 换班完成报告（换班组：{group}）</b>\n\n"
             "🕒 <b>当前班次：</b>{shift}\n"
@@ -126,7 +166,7 @@ TEMPLATE_DEFINITIONS: List[Dict[str, Any]] = [
     {
         "key": "failover",
         "label": "故障转移",
-        "variables": ["group", "shift", "active", "reason", "handover_note", "ddns", "ddns_short", "context", "time"],
+        "variables": ["group", "shift", "active", "reason", "handover_note", "ddns", "ddns_short", "bills", "context", "time"],
         "default": (
             "⚠️ <b>CDT 故障转移报告（换班组：{group}）</b>\n\n"
             "📌 <b>触发原因：</b>{reason}\n"
@@ -137,7 +177,7 @@ TEMPLATE_DEFINITIONS: List[Dict[str, Any]] = [
     {
         "key": "manual_switch",
         "label": "手动切换",
-        "variables": ["group", "shift", "active", "reason", "handover_note", "ddns", "ddns_short", "context", "time"],
+        "variables": ["group", "shift", "active", "reason", "handover_note", "ddns", "ddns_short", "bills", "context", "time"],
         "default": (
             "🔁 <b>CDT 手动切换报告（换班组：{group}）</b>\n\n"
             "🕒 <b>当前班次：</b>{shift}\n"
@@ -171,7 +211,7 @@ TEMPLATE_DEFINITIONS: List[Dict[str, Any]] = [
     {
         "key": "circuit_breaker",
         "label": "全局熔断",
-        "variables": ["group", "shift", "context", "time"],
+        "variables": ["group", "shift", "bills", "context", "time"],
         "default": (
             "🚨 <b>CDT 全局熔断报告（换班组：{group}）</b>\n\n"
             "⛔ 组内所有账号均已达到流量阈值，全员已停止计费\n"
@@ -286,12 +326,19 @@ def sample_variables() -> Dict[str, str]:
         2: SimpleNamespace(running=False, status="Stopped", stopped_mode="StopCharging", public_ip="47.243.13.33", error=None),
         3: SimpleNamespace(running=False, status="Stopped", stopped_mode="StopCharging", public_ip="47.243.14.34", error=None),
     }
+    cycle = datetime.now().astimezone().strftime("%Y-%m")
+    sample_bills = {
+        1: MonthlyBill(billing_cycle=cycle, pretax_amount=12.48, currency="CNY", available_balance=168.50),
+        2: MonthlyBill(billing_cycle=cycle, pretax_amount=8.90, currency="CNY", available_balance=95.20),
+        3: MonthlyBill(billing_cycle=cycle, pretax_amount=5.15, currency="CNY", available_balance=120.00),
+    }
     blocks = format_account_blocks(
         sample_accounts,
         sample_traffic,
         sample_states,
         active_account_id=1,
         ddns_short="✅ 已同步",
+        bills=sample_bills,
     )
     return {
         "group": "港新联合保活",
@@ -301,6 +348,7 @@ def sample_variables() -> Dict[str, str]:
         "handover_note": "切换缓冲期保留旧实例 [香港-备用] 300 秒。",
         "ddns": "成功（updated，IP=47.243.12.32，TTL=300s）",
         "ddns_short": "✅ 已同步",
+        "bills": format_bills_summary(sample_accounts, sample_bills),
         "context": blocks,
         "time": datetime.now().astimezone().strftime("%Y-%m-%d %H:%M"),
     }

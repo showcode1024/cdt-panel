@@ -5,13 +5,86 @@ from __future__ import annotations
 import json
 import logging
 from dataclasses import dataclass
+from datetime import datetime
 from typing import Any, Dict, Optional
 
 LOG = logging.getLogger("cdt_panel.aliyun")
 
+NON_MAINLAND_CN_REGIONS = {"cn-hongkong", "cn-macau", "cn-taiwan"}
+MAINLAND_POOL_ALIASES = {"chinese-mainland", "cn-mainland", "mainland"}
+OVERSEAS_POOL_ALIASES = {"non-chinese-mainland", "overseas", "international"}
+
+BSS_ENDPOINTS = (
+    "business.aliyuncs.com",
+    "business.ap-southeast-1.aliyuncs.com",
+)
+
+
+def cdt_traffic_pool(region_id: str) -> str:
+    """Classify an Aliyun region ID into 'mainland' (中国内地) or 'overseas' (非中国内地)."""
+    rid = (region_id or "").strip().lower()
+    if rid in MAINLAND_POOL_ALIASES:
+        return "mainland"
+    if rid in OVERSEAS_POOL_ALIASES:
+        return "overseas"
+    if rid.startswith("cn-") and rid not in NON_MAINLAND_CN_REGIONS:
+        return "mainland"
+    return "overseas"
+
+
+def cdt_traffic_pool_label(pool_or_region: str) -> str:
+    pool = (
+        pool_or_region
+        if pool_or_region in {"mainland", "overseas"}
+        else cdt_traffic_pool(pool_or_region)
+    )
+    return "中国内地" if pool == "mainland" else "非中国内地"
+
+
+def _parse_money(value: Any) -> Optional[float]:
+    if value is None:
+        return None
+    text = str(value).strip().replace(",", "")
+    if not text:
+        return None
+    try:
+        return float(text)
+    except ValueError:
+        return None
+
+
+def _is_permission_error(exc: Exception) -> bool:
+    msg = str(exc).lower()
+    return any(
+        kw in msg
+        for kw in (
+            "nopermission",
+            "forbidden",
+            "unauthorized",
+            "notauthorized",
+            "ram.permission",
+            "accessdenied",
+        )
+    )
+
 
 class AliyunApiError(RuntimeError):
     """Raised when an Aliyun OpenAPI call fails."""
+
+
+@dataclass
+class MonthlyBill:
+    billing_cycle: str
+    pretax_amount: float = 0.0
+    payment_amount: float = 0.0
+    outstanding_amount: float = 0.0
+    currency: str = "CNY"
+    available_balance: Optional[float] = None
+    error: Optional[str] = None
+
+    @property
+    def ok(self) -> bool:
+        return not self.error
 
 
 @dataclass
@@ -81,13 +154,22 @@ class AliyunAccountClient:
             )
         return self._client
 
-    def _call_json(self, request: Any, operation: str) -> Dict[str, Any]:
+    def _call_json(
+        self,
+        request: Any,
+        operation: str,
+        *,
+        quiet_error: bool = False,
+    ) -> Dict[str, Any]:
         client = self._get_client()
         try:
             raw = client.do_action_with_exception(request)
             response = json.loads(raw.decode("utf-8"))
         except Exception as exc:
-            LOG.error("[%s] %s failed: %s", self.label, operation, exc)
+            if quiet_error:
+                LOG.debug("[%s] %s failed: %s", self.label, operation, exc)
+            else:
+                LOG.error("[%s] %s failed: %s", self.label, operation, exc)
             raise AliyunApiError(f"{operation}: {exc}") from exc
 
         # Only log minimal request id at DEBUG level — fixes the old multi-GB log bloat bug!
@@ -98,6 +180,10 @@ class AliyunAccountClient:
             response.get("RequestId", "-"),
         )
         return response
+
+    @property
+    def traffic_pool(self) -> str:
+        return cdt_traffic_pool(self.region_id)
 
     def get_cdt_traffic_gb(self) -> float:
         from aliyunsdkcore.request import CommonRequest
@@ -113,8 +199,118 @@ class AliyunAccountClient:
         details = response.get("TrafficDetails", [])
         if not isinstance(details, list):
             raise AliyunApiError(f"{self.label} 返回的 TrafficDetails 格式异常")
-        total_bytes = sum(float(item.get("Traffic", 0) or 0) for item in details)
-        return total_bytes / (1024 ** 3)
+
+        target_pool = self.traffic_pool
+        matched_bytes = 0.0
+        for item in details:
+            if not isinstance(item, dict):
+                continue
+            item_region = (item.get("BusinessRegionId") or "").strip()
+            if item_region and cdt_traffic_pool(item_region) != target_pool:
+                continue
+            matched_bytes += float(item.get("Traffic", 0) or 0)
+        return matched_bytes / (1024 ** 3)
+
+    def _call_bss(
+        self,
+        action: str,
+        *,
+        params: Optional[Dict[str, str]] = None,
+        endpoints: tuple[str, ...] = BSS_ENDPOINTS,
+    ) -> tuple[Dict[str, Any], str]:
+        from aliyunsdkcore.request import CommonRequest
+
+        last_exc: Optional[Exception] = None
+        for idx, domain in enumerate(endpoints):
+            request = CommonRequest()
+            request.set_domain(domain)
+            request.set_version("2017-12-14")
+            request.set_action_name(action)
+            request.set_method("POST")
+            request.set_accept_format("json")
+            for k, v in (params or {}).items():
+                request.add_query_param(k, v)
+            try:
+                resp = self._call_json(request, f"{action}({domain})", quiet_error=True)
+                if resp.get("Success") is False:
+                    code = str(resp.get("Code") or "")
+                    msg = str(resp.get("Message") or code or "API 返回失败")
+                    err = AliyunApiError(f"{action}({domain}): {code} {msg}".strip())
+                    if _is_permission_error(err):
+                        raise err
+                    last_exc = err
+                    if idx + 1 < len(endpoints):
+                        continue
+                    raise err
+                return resp, domain
+            except AliyunApiError as exc:
+                if _is_permission_error(exc):
+                    raise
+                last_exc = exc
+                if idx + 1 < len(endpoints):
+                    continue
+                raise
+        assert last_exc is not None
+        raise last_exc
+
+    def get_monthly_bill(self, billing_cycle: Optional[str] = None) -> MonthlyBill:
+        """Query current month bill overview (and best-effort account balance) via Aliyun BSS OpenAPI."""
+        cycle = (billing_cycle or datetime.now().astimezone().strftime("%Y-%m")).strip()
+        try:
+            overview_resp, active_domain = self._call_bss(
+                "QueryBillOverview",
+                params={"BillingCycle": cycle},
+            )
+        except AliyunApiError as exc:
+            if _is_permission_error(exc):
+                LOG.warning("[%s] 查询当月账单缺少 RAM 权限 (AliyunBSSReadOnlyAccess)", self.label)
+                return MonthlyBill(billing_cycle=cycle, error="未授权账单权限")
+            LOG.warning("[%s] 查询当月账单失败: %s", self.label, exc)
+            return MonthlyBill(billing_cycle=cycle, error="查询失败")
+        except Exception as exc:
+            LOG.warning("[%s] 查询当月账单异常: %s", self.label, exc)
+            return MonthlyBill(billing_cycle=cycle, error="查询失败")
+
+        data = overview_resp.get("Data") or {}
+        items_obj = data.get("Items")
+        items = items_obj.get("Item", []) if isinstance(items_obj, dict) else []
+        if not isinstance(items, list):
+            items = []
+
+        pretax = 0.0
+        payment = 0.0
+        outstanding = 0.0
+        currency = "CNY"
+        currency_found = False
+        for item in items:
+            if not isinstance(item, dict):
+                continue
+            pretax += _parse_money(item.get("PretaxAmount")) or 0.0
+            payment += _parse_money(item.get("PaymentAmount")) or 0.0
+            outstanding += _parse_money(item.get("OutstandingAmount")) or 0.0
+            if not currency_found and item.get("Currency"):
+                currency = str(item["Currency"]).strip()
+                currency_found = True
+
+        available_balance: Optional[float] = None
+        try:
+            bal_resp, _ = self._call_bss("QueryAccountBalance", endpoints=(active_domain,))
+            bal_data = bal_resp.get("Data") or {}
+            available_balance = _parse_money(bal_data.get("AvailableAmount"))
+            if not currency_found and bal_data.get("Currency"):
+                currency = str(bal_data["Currency"]).strip()
+        except Exception:
+            # Balance query is optional; user may only have granted QueryBillOverview.
+            pass
+
+        return MonthlyBill(
+            billing_cycle=str(data.get("BillingCycle") or cycle),
+            pretax_amount=round(pretax, 2),
+            payment_amount=round(payment, 2),
+            outstanding_amount=round(outstanding, 2),
+            currency=currency or "CNY",
+            available_balance=round(available_balance, 2) if available_balance is not None else None,
+        )
 
     def describe_instance(self) -> InstanceState:
         from aliyunsdkecs.request.v20140526 import DescribeInstancesRequest

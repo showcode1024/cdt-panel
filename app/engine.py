@@ -11,12 +11,12 @@ from datetime import datetime
 from typing import Any, Callable, Dict, List, Optional, Set, Tuple
 from zoneinfo import ZoneInfo
 
-from .aliyun_client import AliyunAccountClient, InstanceState
+from .aliyun_client import AliyunAccountClient, InstanceState, MonthlyBill
 from .db import Database
 from .ddns import DdnsResult, sync_cloudflare_a_record
 from .notifier import send_telegram_message
 from .schedule import account_threshold_gb, choose_rotation_decision
-from .templates import format_account_blocks, render_notification
+from .templates import format_account_blocks, format_bills_summary, render_notification
 
 LOG = logging.getLogger("cdt_panel.engine")
 MAX_AUTO_TTL_GRACE_SECONDS = 600
@@ -108,6 +108,39 @@ class GroupRunner:
         if not token or not chat_id:
             return False
         return self.notify_fn(token, chat_id, text)
+
+    @staticmethod
+    def _fetch_monthly_bills(
+        accounts: List[Dict[str, Any]],
+        clients: Dict[int, Any],
+        billing_cycle: str,
+    ) -> Dict[int, MonthlyBill]:
+        """Fetch current-month bills right before sending a Telegram notification.
+
+        Deduplicates by AccessKey ID within the same group and never raises so billing
+        permissions or transient BSS errors cannot block rotation notifications.
+        """
+        bills: Dict[int, MonthlyBill] = {}
+        by_ak: Dict[str, MonthlyBill] = {}
+        for acc in accounts:
+            aid = acc["id"]
+            client = clients.get(aid)
+            if client is None or not hasattr(client, "get_monthly_bill"):
+                continue
+            ak = (acc.get("access_key_id") or "").strip()
+            if ak and ak in by_ak:
+                bills[aid] = by_ak[ak]
+                continue
+            try:
+                bill = client.get_monthly_bill(billing_cycle)
+            except Exception as exc:
+                LOG.warning("[%s] 获取当月账单失败: %s", acc.get("label", aid), exc)
+                bill = MonthlyBill(billing_cycle=billing_cycle, error="查询失败")
+            if bill is not None:
+                bills[aid] = bill
+                if ak:
+                    by_ak[ak] = bill
+        return bills
 
     def _active_ready(self, group: Dict[str, Any], status: InstanceState) -> bool:
         return status.running and self.healthcheck_fn(
@@ -676,29 +709,41 @@ class GroupRunner:
             else:
                 ddns_short = "❌ 同步失败"
 
-            tg_blocks = format_account_blocks(
-                enabled_accounts,
-                display_traffic,
-                display_states,
-                active_account_id=decision.active_account_id,
-                ddns_short=ddns_short if cf_enabled else None,
-            )
-            tpl_vars = {
-                "group": _html.escape(group["name"]),
-                "shift": _html.escape(decision.shift_label or decision.shift_key),
-                "active": _html.escape(active_label),
-                "reason": _html.escape(decision.reason),
-                "handover_note": _html.escape(handover_note),
-                "ddns": _html.escape(self._format_ddns(ddns_result)),
-                "ddns_short": ddns_short,
-                "context": tg_blocks,
-                "time": now.strftime("%Y-%m-%d %H:%M"),
-            }
+            billing_cycle = now.strftime("%Y-%m")
+            cached_tpl_vars: Optional[Dict[str, Any]] = None
+
+            def _get_tpl_vars() -> Dict[str, Any]:
+                nonlocal cached_tpl_vars
+                if cached_tpl_vars is not None:
+                    return cached_tpl_vars
+                bills = self._fetch_monthly_bills(enabled_accounts, clients, billing_cycle)
+                tg_blocks = format_account_blocks(
+                    enabled_accounts,
+                    display_traffic,
+                    display_states,
+                    active_account_id=decision.active_account_id,
+                    ddns_short=ddns_short if cf_enabled else None,
+                    bills=bills or None,
+                )
+                cached_tpl_vars = {
+                    "group": _html.escape(group["name"]),
+                    "shift": _html.escape(decision.shift_label or decision.shift_key),
+                    "active": _html.escape(active_label),
+                    "reason": _html.escape(decision.reason),
+                    "handover_note": _html.escape(handover_note),
+                    "ddns": _html.escape(self._format_ddns(ddns_result)),
+                    "ddns_short": ddns_short,
+                    "bills": format_bills_summary(enabled_accounts, bills),
+                    "context": tg_blocks,
+                    "time": now.strftime("%Y-%m-%d %H:%M"),
+                }
+                return cached_tpl_vars
+
             run_succeeded = converged and ddns_result.ok
 
             if decision.mode == "circuit_breaker":
                 if converged and state.get("mode") != "circuit_breaker":
-                    msg = render_notification(self.db, "circuit_breaker", **tpl_vars)
+                    msg = render_notification(self.db, "circuit_breaker", **_get_tpl_vars())
                     self._notify(group, msg)
                     self.db.record_event(
                         group_id=group_id,
@@ -727,12 +772,13 @@ class GroupRunner:
                         state["last_alert_key"] = alert_key
             elif circuit_breaker_recovery:
                 if run_succeeded:
+                    vars_now = _get_tpl_vars()
                     msg = (
                         f"🟢 <b>CDT 熔断恢复报告（换班组：{_html.escape(group['name'])}）</b>\n\n"
                         f"🕒 <b>当前班次：</b>{_html.escape(decision.shift_label or decision.shift_key)}\n"
                         f"📌 <b>恢复说明：</b>{_html.escape(decision.reason)}\n"
                         f"━━━━━━━━━━━━━━\n\n"
-                        f"{tg_blocks}"
+                        f"{vars_now['context']}"
                     )
                     self._notify(group, msg)
                     self.db.record_event(
@@ -766,7 +812,7 @@ class GroupRunner:
                         state["last_alert_key"] = alert_key
             elif scheduled_handover:
                 if run_succeeded:
-                    msg = render_notification(self.db, "handover", **tpl_vars)
+                    msg = render_notification(self.db, "handover", **_get_tpl_vars())
                     self._notify(group, msg)
                     self.db.record_event(
                         group_id=group_id,
@@ -782,7 +828,7 @@ class GroupRunner:
                         state.get("last_alert_key") != alert_key
                         and state.get("shift_exception_sent_for") != decision.shift_key
                     ):
-                        msg = render_notification(self.db, "handover_failed", **tpl_vars)
+                        msg = render_notification(self.db, "handover_failed", **_get_tpl_vars())
                         self._notify(group, msg)
                         self.db.record_event(
                             group_id=group_id,
@@ -795,7 +841,7 @@ class GroupRunner:
                         state["last_alert_key"] = alert_key
             elif recovery_detected:
                 if run_succeeded:
-                    msg = render_notification(self.db, "recovery", **tpl_vars)
+                    msg = render_notification(self.db, "recovery", **_get_tpl_vars())
                     self._notify(group, msg)
                     self.db.record_event(
                         group_id=group_id,
@@ -808,7 +854,7 @@ class GroupRunner:
                 else:
                     alert_key = f"recovery_failed:{decision.active_account_id}"
                     if state.get("last_alert_key") != alert_key:
-                        msg = render_notification(self.db, "recovery_failed", **tpl_vars)
+                        msg = render_notification(self.db, "recovery_failed", **_get_tpl_vars())
                         self._notify(group, msg)
                         self.db.record_event(
                             group_id=group_id,
@@ -823,7 +869,7 @@ class GroupRunner:
                 label_event = "手动切换" if decision.mode == "manual" else "临时换班/故障转移"
                 tpl_key = "manual_switch" if decision.mode == "manual" else "failover"
                 if run_succeeded:
-                    msg = render_notification(self.db, tpl_key, **tpl_vars)
+                    msg = render_notification(self.db, tpl_key, **_get_tpl_vars())
                     self._notify(group, msg)
                     self.db.record_event(
                         group_id=group_id,
@@ -861,7 +907,7 @@ class GroupRunner:
                 and state.get("mode") != "failover"
             ):
                 if run_succeeded:
-                    msg = render_notification(self.db, "failover", **tpl_vars)
+                    msg = render_notification(self.db, "failover", **_get_tpl_vars())
                     self._notify(group, msg)
                     self.db.record_event(
                         group_id=group_id,
@@ -895,7 +941,7 @@ class GroupRunner:
             elif ddns_needed and not ddns_result.ok:
                 alert_key = f"ddns_failed:{decision.active_account_id}:{ddns_result.ip or ''}"
                 if state.get("last_alert_key") != alert_key:
-                    msg = render_notification(self.db, "ddns_failed", **tpl_vars)
+                    msg = render_notification(self.db, "ddns_failed", **_get_tpl_vars())
                     self._notify(group, msg)
                     self.db.record_event(
                         group_id=group_id,

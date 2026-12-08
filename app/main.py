@@ -16,7 +16,7 @@ from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
-from .aliyun_client import AliyunAccountClient
+from .aliyun_client import AliyunAccountClient, cdt_traffic_pool_label
 from .config import RuntimeConfig, get_runtime_config
 from .db import Database
 from .ddns import check_cloudflare_record
@@ -32,7 +32,14 @@ from .notifier import send_telegram_message
 from .schedule import validate_schedule_rule
 from .scheduler import PanelScheduler
 from .security import SecretBox
-from .templates import list_templates, reset_templates, safe_render, sample_variables, save_custom_templates
+from .templates import (
+    format_bill_summary,
+    list_templates,
+    reset_templates,
+    safe_render,
+    sample_variables,
+    save_custom_templates,
+)
 from .updater import PanelUpdater
 from .version import APP_NAME, __version__
 
@@ -555,15 +562,33 @@ def create_app(
                 spot_strategy=state.spot_strategy,
                 error=state.error,
             )
+            pool_label = cdt_traffic_pool_label(acc["region_id"])
             if state.error:
-                return {"ok": False, "detail": f"CDT={traffic_gb:.2f} GiB，但 ECS 查询失败: {state.error}"}
+                return {
+                    "ok": False,
+                    "detail": f"CDT({pool_label})={traffic_gb:.2f} GiB，但 ECS 查询失败: {state.error}",
+                }
+            bill = client.get_monthly_bill()
+            bill_text = format_bill_summary(bill)
             return {
                 "ok": True,
                 "traffic_gb": round(traffic_gb, 2),
+                "traffic_pool": client.traffic_pool,
                 "status": state.status,
                 "stopped_mode": state.stopped_mode,
                 "public_ip": state.public_ip,
-                "detail": f"连接成功：CDT {traffic_gb:.2f} GiB | ECS {state.status} ({state.public_ip or '无公网IP'})",
+                "bill": {
+                    "billing_cycle": bill.billing_cycle,
+                    "pretax_amount": bill.pretax_amount,
+                    "currency": bill.currency,
+                    "available_balance": bill.available_balance,
+                    "error": bill.error,
+                },
+                "detail": (
+                    f"连接成功：CDT({pool_label}) {traffic_gb:.2f} GiB | "
+                    f"ECS {state.status} ({state.public_ip or '无公网IP'}) | "
+                    f"当月账单 {bill_text}"
+                ),
             }
         except Exception as exc:
             return {"ok": False, "detail": f"测试失败: {exc}"}
