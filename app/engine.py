@@ -20,6 +20,7 @@ from .templates import format_account_blocks, format_bills_summary, render_notif
 
 LOG = logging.getLogger("cdt_panel.engine")
 MAX_AUTO_TTL_GRACE_SECONDS = 600
+PREVIEW_BILL_CACHE_TTL_SECONDS = 300.0
 
 
 def _tcp_health_check(status: InstanceState, port: int, timeout_seconds: int) -> bool:
@@ -77,6 +78,8 @@ class GroupRunner:
         self._group_locks: Dict[int, threading.Lock] = {}
         self._locks_guard = threading.Lock()
         self._running_groups: Dict[int, str] = {}
+        self._preview_bill_cache: Dict[Tuple[int, str], Tuple[float, Dict[int, MonthlyBill]]] = {}
+        self._preview_cache_lock = threading.Lock()
 
     def _get_group_lock(self, group_id: int) -> threading.Lock:
         with self._locks_guard:
@@ -1058,3 +1061,134 @@ class GroupRunner:
         finally:
             self._running_groups.pop(group_id, None)
             lock.release()
+
+    def build_preview_variables(
+        self,
+        group_id: int,
+        *,
+        fetch_bills: bool = False,
+        force_refresh_bills: bool = False,
+    ) -> Tuple[Dict[str, Any], Dict[str, Any]]:
+        """Build template variables from a group's live stored telemetry and optional monthly bills."""
+        group = self.db.get_group(group_id, include_secrets=True)
+        if not group:
+            raise KeyError("轮换组不存在")
+
+        accounts = [a for a in group["accounts"] if a["enabled"]] or list(group["accounts"])
+        try:
+            tz = ZoneInfo(group.get("timezone", "Asia/Shanghai"))
+        except Exception:
+            tz = ZoneInfo("Asia/Shanghai")
+        now = self.now_fn(tz)
+
+        traffic: Dict[int, float] = {
+            acc["id"]: float(acc.get("last_traffic_gb") or 0.0)
+            for acc in accounts
+        }
+        states: Dict[int, InstanceState] = {
+            acc["id"]: InstanceState(
+                status=acc.get("last_status"),
+                stopped_mode=acc.get("last_stopped_mode"),
+                public_ip=acc.get("last_public_ip"),
+                spot_strategy=acc.get("last_spot_strategy"),
+                error=acc.get("last_error"),
+            )
+            for acc in accounts
+        }
+        decision = choose_rotation_decision(group, accounts, traffic, now) if accounts else None
+
+        state = dict(group.get("runtime_state") or {})
+        acc_by_id = {acc["id"]: acc for acc in accounts}
+        raw_active = state.get("active_account_id")
+        if raw_active in acc_by_id:
+            active_id: Optional[int] = raw_active
+        else:
+            active_id = decision.active_account_id if decision else None
+
+        active_label = (
+            acc_by_id[active_id]["label"]
+            if active_id is not None and active_id in acc_by_id
+            else (state.get("active_account_label") or "NONE")
+        )
+        shift_text = (
+            (decision.shift_label or decision.shift_key)
+            if decision
+            else (state.get("last_shift_key") or "暂无排班")
+        )
+        reason_text = (
+            (state.get("reason") or "").strip()
+            or (decision.reason if decision else "")
+            or "当前运行正常"
+        )
+
+        cf_enabled = bool(group.get("cloudflare_enabled"))
+        last_ddns = state.get("last_ddns") or {}
+        if not cf_enabled:
+            ddns_short = "⏭ 未启用"
+            ddns_text = self._format_ddns(
+                DdnsResult(True, "skipped", state.get("active_ip"), "未启用 Cloudflare DDNS")
+            )
+        elif last_ddns:
+            ddns_res = DdnsResult(
+                bool(last_ddns.get("ok")),
+                str(last_ddns.get("action") or "unchanged"),
+                last_ddns.get("ip") or state.get("active_ip"),
+                str(last_ddns.get("detail") or ""),
+            )
+            if ddns_res.action in {"updated", "unchanged"} and ddns_res.ok:
+                ddns_short = "✅ 已同步"
+            elif ddns_res.action == "skipped":
+                ddns_short = "⏭ 未启用"
+            else:
+                ddns_short = "❌ 同步失败"
+            ddns_text = self._format_ddns(ddns_res)
+        else:
+            ddns_short = "⏳ 待同步"
+            ddns_text = "DDNS：尚未执行同步"
+
+        billing_cycle = now.strftime("%Y-%m")
+        cache_key = (group_id, billing_cycle)
+        bills: Dict[int, MonthlyBill] = {}
+        if accounts:
+            cached: Optional[Dict[int, MonthlyBill]] = None
+            if not force_refresh_bills:
+                with self._preview_cache_lock:
+                    entry = self._preview_bill_cache.get(cache_key)
+                    if entry and (time.monotonic() - entry[0]) < PREVIEW_BILL_CACHE_TTL_SECONDS:
+                        cached = entry[1]
+            if cached is not None:
+                bills = cached
+            elif fetch_bills:
+                clients = {acc["id"]: self.client_factory(acc) for acc in accounts}
+                bills = self._fetch_monthly_bills(accounts, clients, billing_cycle)
+                with self._preview_cache_lock:
+                    self._preview_bill_cache[cache_key] = (time.monotonic(), bills)
+
+        tg_blocks = (
+            format_account_blocks(
+                accounts,
+                traffic,
+                states,
+                active_account_id=active_id,
+                ddns_short=ddns_short if cf_enabled else None,
+                bills=bills or None,
+            )
+            if accounts
+            else "（该轮换组暂无账号）"
+        )
+        grace_s = int(group.get("dns_grace_seconds", 180) or 0)
+        handover_note = f"当前配置的切换缓冲期为 {grace_s} 秒（实时状态预览）。"
+
+        vars_dict: Dict[str, Any] = {
+            "group": _html.escape(group["name"]),
+            "shift": _html.escape(shift_text),
+            "active": _html.escape(str(active_label)),
+            "reason": _html.escape(reason_text),
+            "handover_note": _html.escape(handover_note),
+            "ddns": _html.escape(ddns_text),
+            "ddns_short": ddns_short,
+            "bills": format_bills_summary(accounts, bills),
+            "context": tg_blocks,
+            "time": now.strftime("%Y-%m-%d %H:%M"),
+        }
+        return group, vars_dict

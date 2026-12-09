@@ -142,6 +142,8 @@ class TemplateResetPayload(BaseModel):
 class TemplatePreviewPayload(BaseModel):
     content: str
     send: bool = False
+    group_id: Optional[int] = None
+    fetch_bills: Optional[bool] = None
 
 
 def _validate_group_payload(payload: GroupPayload) -> None:
@@ -692,6 +694,40 @@ def create_app(
         payload: TemplatePreviewPayload,
         _: Dict[str, Any] = Depends(require_auth),
     ) -> Dict[str, Any]:
+        if payload.group_id is not None:
+            should_fetch_bills = bool(payload.send) if payload.fetch_bills is None else bool(payload.fetch_bills)
+            try:
+                group, tpl_vars = runner.build_preview_variables(
+                    payload.group_id,
+                    fetch_bills=should_fetch_bills,
+                    force_refresh_bills=bool(payload.send and should_fetch_bills),
+                )
+            except KeyError:
+                raise HTTPException(status_code=404, detail="轮换组不存在")
+            rendered = safe_render(payload.content, tpl_vars)
+            if payload.send:
+                token, chat_id = runner._resolve_telegram(group)
+                ok = send_telegram_message(token, chat_id, rendered)
+                return {
+                    "ok": ok,
+                    "rendered": rendered,
+                    "source": "group",
+                    "group_id": group["id"],
+                    "group_name": group["name"],
+                    "detail": (
+                        f"已使用「{group['name']}」当前真实状态发送到 Telegram"
+                        if ok
+                        else "发送失败，请检查该轮换组或全局 Telegram Bot Token 与 Chat ID"
+                    ),
+                }
+            return {
+                "ok": True,
+                "rendered": rendered,
+                "source": "group",
+                "group_id": group["id"],
+                "group_name": group["name"],
+            }
+
         rendered = safe_render(payload.content, sample_variables())
         if payload.send:
             token = db.get_setting("global_telegram_bot_token", "")
@@ -700,9 +736,10 @@ def create_app(
             return {
                 "ok": ok,
                 "rendered": rendered,
+                "source": "sample",
                 "detail": "预览消息已发送到 Telegram" if ok else "发送失败，请先配置全局 Telegram Bot Token 与 Chat ID",
             }
-        return {"ok": True, "rendered": rendered}
+        return {"ok": True, "rendered": rendered, "source": "sample"}
 
     # ---------- Auto-Updater ----------
 

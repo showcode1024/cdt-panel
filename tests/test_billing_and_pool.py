@@ -388,3 +388,214 @@ def test_template_preview_includes_bill_and_pool_labels(tmp_path: Path):
     ).json()
     assert "非中国内地" in prev["rendered"]
     assert "┃ 💰 当月账单：¥12.48（余额 ¥168.50）" in prev["rendered"]
+
+
+def test_template_preview_and_send_with_real_group_state(tmp_path: Path, monkeypatch):
+    cfg = RuntimeConfig(
+        root_dir=tmp_path,
+        data_dir=tmp_path / "data",
+        db_path=tmp_path / "data" / "cdt_panel.db",
+        secret_key_path=tmp_path / "data" / ".secret.key",
+        log_dir=tmp_path / "data" / "logs",
+        log_file=tmp_path / "data" / "logs" / "cdt_panel.log",
+        host="127.0.0.1",
+        port=8787,
+        log_level="INFO",
+        log_max_bytes=1024 * 1024,
+        log_backup_count=2,
+        github_repo="showcode1024/cdt-panel",
+        admin_username_env="",
+        admin_password_env="",
+    )
+    app = create_app(runtime=cfg, start_scheduler=False)
+    client = TestClient(app)
+    client.post("/api/auth/setup", json={"username": "admin", "password": "secret-password"})
+
+    # Global Telegram fallback credentials
+    client.put(
+        "/api/settings",
+        json={"global_telegram_bot_token": "global-bot-tok", "global_telegram_chat_id": "999000"},
+    )
+
+    g1 = client.post(
+        "/api/groups",
+        json={
+            "name": "香港真实组",
+            "cloudflare_enabled": True,
+            "cloudflare_api_token": "cf-tok",
+            "cloudflare_zone_id": "zone-1",
+            "cloudflare_record_id": "rec-1",
+            "cloudflare_record_name": "hk.example.com",
+            "telegram_bot_token": "group-bot-tok",
+            "telegram_chat_id": "111222",
+        },
+    ).json()
+    g2 = client.post(
+        "/api/groups",
+        json={"name": "日本回退组", "cloudflare_enabled": False},
+    ).json()
+
+    a1 = client.post(
+        f"/api/groups/{g1['id']}/accounts",
+        json={
+            "label": "hk1",
+            "priority": 1,
+            "access_key_id": "AK_1",
+            "access_key_secret": "SK_1",
+            "region_id": "cn-hongkong",
+            "instance_id": "i-real-hk1",
+            "schedules": [{"name": "AM", "start_time": "00:00", "end_time": "12:00"}],
+        },
+    ).json()
+    a2 = client.post(
+        f"/api/groups/{g1['id']}/accounts",
+        json={
+            "label": "hk2",
+            "priority": 2,
+            "access_key_id": "AK_2",
+            "access_key_secret": "SK_2",
+            "region_id": "cn-hongkong",
+            "instance_id": "i-real-hk2",
+            "schedules": [{"name": "PM", "start_time": "12:00", "end_time": "24:00"}],
+        },
+    ).json()
+
+    db: Database = app.state.db
+    db.update_account_telemetry(
+        a1["id"],
+        traffic_gb=12.34,
+        status="Running",
+        stopped_mode="Not-applicable",
+        public_ip="8.218.191.32",
+    )
+    db.update_account_telemetry(
+        a2["id"],
+        traffic_gb=45.67,
+        status="Stopped",
+        stopped_mode="StopCharging",
+        public_ip="8.218.201.9",
+    )
+    db.save_group_runtime_state(
+        g1["id"],
+        {
+            "initialized": True,
+            "active_account_id": a1["id"],
+            "active_account_label": "hk1",
+            "active_ip": "8.218.191.32",
+            "reason": "当前班次命中 hk1",
+            "last_ddns": {
+                "ok": True,
+                "action": "unchanged",
+                "ip": "8.218.191.32",
+                "detail": "A 记录已是当前 IP",
+            },
+        },
+    )
+
+    bill_queries: List[str] = []
+
+    class _FakePreviewClient:
+        def __init__(self, acc: Dict[str, Any]) -> None:
+            self.acc = acc
+
+        def get_monthly_bill(self, billing_cycle: str) -> MonthlyBill:
+            bill_queries.append(f"{self.acc['label']}:{billing_cycle}")
+            amt = 9.88 if self.acc["label"] == "hk1" else 3.21
+            return MonthlyBill(
+                billing_cycle=billing_cycle,
+                pretax_amount=amt,
+                currency="CNY",
+                available_balance=100.0,
+            )
+
+    app.state.runner.client_factory = lambda acc: _FakePreviewClient(acc)
+    sent_messages: List[tuple[str, str, str]] = []
+    monkeypatch.setattr(
+        "app.main.send_telegram_message",
+        lambda token, chat_id, text: sent_messages.append((token, chat_id, text)) or True,
+    )
+
+    tpls = client.get("/api/templates").json()
+    handover = next(t for t in tpls if t["key"] == "handover")
+
+    # Preview with real group_id & fetch_bills=True
+    prev = client.post(
+        "/api/templates/preview",
+        json={
+            "content": handover["default_content"],
+            "send": False,
+            "group_id": g1["id"],
+            "fetch_bills": True,
+        },
+    )
+    assert prev.status_code == 200
+    data = prev.json()
+    assert data["source"] == "group"
+    assert data["group_id"] == g1["id"]
+    rendered = data["rendered"]
+    assert "香港真实组" in rendered
+    assert "<code>i-real-hk1</code>" in rendered
+    assert "<code>i-real-hk2</code>" in rendered
+    assert "┃ 🌐 IP：8.218.191.32" in rendered
+    assert "┃ 📈 流量：12.34 GB（非中国内地）" in rendered
+    assert "┃ 📈 流量：45.67 GB（非中国内地）" in rendered
+    assert "┃ 💰 当月账单：¥9.88（余额 ¥100.00）" in rendered
+    assert "┃ 💰 当月账单：¥3.21（余额 ¥100.00）" in rendered
+    assert "香港-主力" not in rendered
+    assert len(bill_queries) == 2
+
+    # Second preview within TTL reuses cached bills (no extra bill queries)
+    prev_cached = client.post(
+        "/api/templates/preview",
+        json={
+            "content": handover["default_content"],
+            "send": False,
+            "group_id": g1["id"],
+            "fetch_bills": True,
+        },
+    ).json()
+    assert prev_cached["ok"] is True
+    assert len(bill_queries) == 2
+
+    # Test send with group_id forces bill refresh and uses group Telegram credentials
+    send_res = client.post(
+        "/api/templates/preview",
+        json={
+            "content": handover["default_content"],
+            "send": True,
+            "group_id": g1["id"],
+            "fetch_bills": True,
+        },
+    )
+    assert send_res.status_code == 200
+    sdata = send_res.json()
+    assert sdata["ok"] is True
+    assert sdata["source"] == "group"
+    assert "香港真实组" in sdata["detail"]
+    assert len(bill_queries) == 4
+    assert len(sent_messages) == 1
+    assert sent_messages[0][0] == "group-bot-tok"
+    assert sent_messages[0][1] == "111222"
+    assert "<code>i-real-hk1</code>" in sent_messages[0][2]
+
+    # Group without its own Telegram falls back to global Telegram settings
+    fallback_res = client.post(
+        "/api/templates/preview",
+        json={
+            "content": "组：{group} | {context}",
+            "send": True,
+            "group_id": g2["id"],
+        },
+    )
+    assert fallback_res.status_code == 200
+    assert len(sent_messages) == 2
+    assert sent_messages[1][0] == "global-bot-tok"
+    assert sent_messages[1][1] == "999000"
+    assert "日本回退组" in sent_messages[1][2]
+
+    # Nonexistent group returns 404
+    missing = client.post(
+        "/api/templates/preview",
+        json={"content": "hello", "send": False, "group_id": 99999},
+    )
+    assert missing.status_code == 404

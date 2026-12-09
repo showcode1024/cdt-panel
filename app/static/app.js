@@ -3,6 +3,7 @@
   const state = {
     overview: null,
     templates: [],
+    tplGroups: [],
     activeTab: "groups",
     logMode: "events",
     pollTimer: null,
@@ -966,10 +967,11 @@
   // ---------- Settings, Templates & Updater ----------
   async function loadSettings() {
     try {
-      const [settings, upd, templates] = await Promise.all([
+      const [settings, upd, templates, groups] = await Promise.all([
         api("/api/settings"),
         api("/api/updater/status"),
         api("/api/templates"),
+        api("/api/groups"),
       ]);
       setTokenFieldState(
         "set-tg-token",
@@ -982,12 +984,53 @@
       $("set-event-retention").value = settings.event_retention_count || 2000;
       $("pwd-new-user").value = settings.admin_username || "admin";
 
+      state.tplGroups = groups || [];
+      renderTemplateGroupSelector();
       state.templates = templates || [];
       renderTemplateSelector();
       renderUpdater(upd);
     } catch (err) {
       toast(err.message, "err");
     }
+  }
+
+  function renderTemplateGroupSelector() {
+    const sel = $("tpl-group-select");
+    if (!sel) return;
+    const prev = sel.value;
+    const groups = state.tplGroups || [];
+    const hasPrev =
+      prev === ""
+        ? sel.options.length > 0
+        : groups.some((g) => String(g.id) === prev);
+
+    let selectedVal;
+    if (hasPrev) {
+      selectedVal = prev;
+    } else if (groups.length) {
+      const preferred = groups.find((g) => g.enabled) || groups[0];
+      selectedVal = String(preferred.id);
+    } else {
+      selectedVal = "";
+    }
+
+    const groupOpts = groups
+      .map(
+        (g) =>
+          `<option value="${esc(g.id)}" ${
+            String(g.id) === selectedVal ? "selected" : ""
+          }>实时：${esc(g.name)}</option>`
+      )
+      .join("");
+    const sampleOpt = `<option value="" ${
+      selectedVal === "" ? "selected" : ""
+    }>示例数据</option>`;
+    sel.innerHTML = groupOpts + sampleOpt;
+  }
+
+  function selectedTemplateGroupId() {
+    const val = $("tpl-group-select")?.value ?? "";
+    return val ? Number(val) : null;
   }
 
   function renderTemplateSelector(keepKey) {
@@ -1016,6 +1059,7 @@
   }
 
   $("tpl-select").addEventListener("change", showSelectedTemplate);
+  $("tpl-group-select").addEventListener("change", () => previewTemplate(false));
 
   $("tpl-vars").addEventListener("click", (e) => {
     const chip = e.target.closest(".var-chip");
@@ -1073,7 +1117,12 @@
     try {
       const res = await api("/api/templates/preview", {
         method: "POST",
-        body: JSON.stringify({ content: $("tpl-content").value, send: false }),
+        body: JSON.stringify({
+          content: $("tpl-content").value,
+          send: false,
+          group_id: selectedTemplateGroupId(),
+          fetch_bills: true,
+        }),
       });
       const box = $("tpl-preview-box");
       box.innerHTML = renderTelegramSafeHtml(res.rendered || "");
@@ -1087,14 +1136,29 @@
   $("btn-tpl-preview").addEventListener("click", () => previewTemplate(false));
 
   $("btn-tpl-send").addEventListener("click", async () => {
+    const btn = $("btn-tpl-send");
+    btn.disabled = true;
     try {
       const res = await api("/api/templates/preview", {
         method: "POST",
-        body: JSON.stringify({ content: $("tpl-content").value, send: true }),
+        body: JSON.stringify({
+          content: $("tpl-content").value,
+          send: true,
+          group_id: selectedTemplateGroupId(),
+          fetch_bills: true,
+        }),
       });
+      if (res.rendered) {
+        const box = $("tpl-preview-box");
+        box.innerHTML = renderTelegramSafeHtml(res.rendered);
+        box.classList.remove("hidden");
+        $("tpl-preview-placeholder")?.classList.add("hidden");
+      }
       toast(res.detail || (res.ok ? "已发送" : "发送失败"), res.ok ? "ok" : "err");
     } catch (err) {
       toast(err.message, "err");
+    } finally {
+      btn.disabled = false;
     }
   });
 
