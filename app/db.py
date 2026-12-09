@@ -95,6 +95,7 @@ CREATE TABLE IF NOT EXISTS settings (
 CREATE TABLE IF NOT EXISTS rotation_groups (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     name TEXT NOT NULL UNIQUE,
+    sort_order INTEGER NOT NULL DEFAULT 0,
     enabled INTEGER NOT NULL DEFAULT 1,
     timezone TEXT NOT NULL DEFAULT 'Asia/Shanghai',
     schedule_mode TEXT NOT NULL DEFAULT 'time_rules',
@@ -215,6 +216,29 @@ class Database:
     def _init_db(self) -> None:
         with self._connect() as conn:
             conn.executescript(SCHEMA_SQL)
+            cols = {
+                r["name"]
+                for r in conn.execute("PRAGMA table_info(rotation_groups)").fetchall()
+            }
+            if "sort_order" not in cols:
+                conn.execute(
+                    "ALTER TABLE rotation_groups ADD COLUMN sort_order INTEGER NOT NULL DEFAULT 0"
+                )
+            needs_order = conn.execute(
+                "SELECT 1 FROM rotation_groups WHERE sort_order <= 0 LIMIT 1"
+            ).fetchone()
+            if needs_order:
+                rows = conn.execute(
+                    """
+                    SELECT id FROM rotation_groups
+                    ORDER BY CASE WHEN sort_order > 0 THEN 0 ELSE 1 END, sort_order ASC, id ASC
+                    """
+                ).fetchall()
+                for idx, r in enumerate(rows, start=1):
+                    conn.execute(
+                        "UPDATE rotation_groups SET sort_order = ? WHERE id = ?",
+                        (idx, r["id"]),
+                    )
             now = utc_now_iso()
             for k, v in DEFAULT_SETTINGS.items():
                 conn.execute(
@@ -286,6 +310,7 @@ class Database:
         item: Dict[str, Any] = {
             "id": row["id"],
             "name": row["name"],
+            "sort_order": row["sort_order"],
             "enabled": bool(row["enabled"]),
             "timezone": row["timezone"],
             "schedule_mode": row["schedule_mode"],
@@ -354,7 +379,9 @@ class Database:
 
     def list_groups(self, *, include_secrets: bool = False) -> List[Dict[str, Any]]:
         with self._connect() as conn:
-            group_rows = conn.execute("SELECT * FROM rotation_groups ORDER BY id ASC").fetchall()
+            group_rows = conn.execute(
+                "SELECT * FROM rotation_groups ORDER BY sort_order ASC, id ASC"
+            ).fetchall()
             acc_rows = conn.execute(
                 "SELECT * FROM accounts ORDER BY priority ASC, id ASC"
             ).fetchall()
@@ -411,10 +438,13 @@ class Database:
         cf_token = self.secret_box.encrypt((payload.get("cloudflare_api_token") or "").strip())
         tg_token = self.secret_box.encrypt((payload.get("telegram_bot_token") or "").strip())
         with self._connect() as conn:
+            next_order = int(
+                conn.execute("SELECT COALESCE(MAX(sort_order), 0) + 1 FROM rotation_groups").fetchone()[0]
+            )
             cur = conn.execute(
                 """
                 INSERT INTO rotation_groups (
-                    name, enabled, timezone, schedule_mode, round_robin_days, round_robin_anchor,
+                    name, sort_order, enabled, timezone, schedule_mode, round_robin_days, round_robin_anchor,
                     check_interval_seconds, verify_timeout_seconds, poll_seconds,
                     default_traffic_threshold_gb, dns_grace_seconds,
                     healthcheck_port, healthcheck_timeout_seconds,
@@ -422,10 +452,11 @@ class Database:
                     cloudflare_record_id, cloudflare_record_name,
                     telegram_bot_token, telegram_chat_id,
                     created_at, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     payload["name"].strip(),
+                    next_order,
                     1 if payload.get("enabled", True) else 0,
                     (payload.get("timezone") or "Asia/Shanghai").strip(),
                     (payload.get("schedule_mode") or "time_rules").strip(),
@@ -561,6 +592,31 @@ class Database:
         with self._connect() as conn:
             cur = conn.execute("DELETE FROM rotation_groups WHERE id = ?", (group_id,))
             return cur.rowcount > 0
+
+    def reorder_groups(self, group_ids: List[int]) -> List[Dict[str, Any]]:
+        if len(group_ids) != len(set(group_ids)):
+            raise ValueError("轮换组排序列表中存在重复项")
+        with self._connect() as conn:
+            existing_ids = [
+                int(r["id"])
+                for r in conn.execute(
+                    "SELECT id FROM rotation_groups ORDER BY sort_order ASC, id ASC"
+                ).fetchall()
+            ]
+            if not group_ids and existing_ids:
+                raise ValueError("排序列表不能为空")
+            existing_set = set(existing_ids)
+            if any(gid not in existing_set for gid in group_ids):
+                raise ValueError("包含不存在的轮换组 ID")
+            seen = set(group_ids)
+            final_order = list(group_ids) + [gid for gid in existing_ids if gid not in seen]
+            now = utc_now_iso()
+            for idx, gid in enumerate(final_order, start=1):
+                conn.execute(
+                    "UPDATE rotation_groups SET sort_order = ?, updated_at = ? WHERE id = ?",
+                    (idx, now, gid),
+                )
+        return self.list_groups(include_secrets=False)
 
     def set_group_manual_active(self, group_id: int, account_id: Optional[int]) -> Optional[Dict[str, Any]]:
         with self._connect() as conn:

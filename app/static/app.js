@@ -7,6 +7,11 @@
     activeTab: "groups",
     logMode: "events",
     pollTimer: null,
+    draggingGroupId: null,
+    dragTarget: null,
+    reorderingGroups: false,
+    groupSecretReqId: 0,
+    accountSecretReqId: 0,
   };
 
   const $ = (id) => document.getElementById(id);
@@ -24,6 +29,11 @@
     lock: `<svg viewBox="0 0 20 20" fill="none" aria-hidden="true"><rect x="4.5" y="9" width="11" height="7.5" rx="2.4" stroke="currentColor" stroke-width="1.6"/><path d="M7 9V6.8a3 3 0 0 1 6 0V9" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/></svg>`,
     swap: `<svg viewBox="0 0 20 20" fill="none" aria-hidden="true"><path d="M4.5 7.5h11m0 0-2.8-2.8m2.8 2.8-2.8 2.8M15.5 12.5h-11m0 0 2.8-2.8m-2.8 2.8 2.8 2.8" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg>`,
     dots: `<svg viewBox="0 0 20 20" fill="none" aria-hidden="true"><circle cx="5" cy="10" r="1.4" fill="currentColor"/><circle cx="10" cy="10" r="1.4" fill="currentColor"/><circle cx="15" cy="10" r="1.4" fill="currentColor"/></svg>`,
+    grip: `<svg viewBox="0 0 20 20" fill="none" aria-hidden="true"><circle cx="7.5" cy="5.5" r="1.25" fill="currentColor"/><circle cx="12.5" cy="5.5" r="1.25" fill="currentColor"/><circle cx="7.5" cy="10" r="1.25" fill="currentColor"/><circle cx="12.5" cy="10" r="1.25" fill="currentColor"/><circle cx="7.5" cy="14.5" r="1.25" fill="currentColor"/><circle cx="12.5" cy="14.5" r="1.25" fill="currentColor"/></svg>`,
+    arrowUp: `<svg viewBox="0 0 20 20" fill="none" aria-hidden="true"><path d="m5.5 12 4.5-4.5 4.5 4.5" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"/></svg>`,
+    arrowDown: `<svg viewBox="0 0 20 20" fill="none" aria-hidden="true"><path d="m5.5 8 4.5 4.5 4.5-4.5" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"/></svg>`,
+    copy: `<svg viewBox="0 0 20 20" fill="none" aria-hidden="true"><rect x="7" y="7" width="9" height="9" rx="1.8" stroke="currentColor" stroke-width="1.5"/><path d="M13 7V5.4A1.4 1.4 0 0 0 11.6 4H5.4A1.4 1.4 0 0 0 4 5.4v6.2A1.4 1.4 0 0 0 5.4 13H7" stroke="currentColor" stroke-width="1.5"/></svg>`,
+    check: `<svg viewBox="0 0 20 20" fill="none" aria-hidden="true"><path d="m4.8 10.4 3.4 3.4 7-7.4" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg>`,
   };
 
   // ---------- Theme (Apple iOS Light Default + Dark Mode) ----------
@@ -62,8 +72,125 @@
     el.className = "toast";
     el.innerHTML = `<span class="dot ${dotClass}"></span><span>${esc(msg)}</span>`;
     $("toast-container").appendChild(el);
-    setTimeout(() => el.remove(), 3800);
+    setTimeout(() => {
+      el.classList.add("is-leaving");
+      setTimeout(() => el.remove(), 220);
+    }, 3400);
   }
+
+  async function copyText(text) {
+    const value = String(text ?? "");
+    if (!value) return false;
+    if (navigator.clipboard && window.isSecureContext) {
+      try {
+        await navigator.clipboard.writeText(value);
+        return true;
+      } catch {
+        // Fallback below
+      }
+    }
+    const ta = document.createElement("textarea");
+    ta.value = value;
+    ta.setAttribute("readonly", "");
+    ta.style.position = "fixed";
+    ta.style.opacity = "0";
+    document.body.appendChild(ta);
+    ta.select();
+    let ok = false;
+    try {
+      ok = document.execCommand("copy");
+    } catch {
+      ok = false;
+    }
+    ta.remove();
+    return ok;
+  }
+
+  document.querySelectorAll(".input-copy-btn").forEach((btn) => {
+    btn.innerHTML = ICONS.copy;
+  });
+
+  document.addEventListener("click", async (e) => {
+    const inputCopyBtn = e.target.closest(".input-copy-btn[data-copy-target]");
+    if (inputCopyBtn) {
+      const target = $(inputCopyBtn.dataset.copyTarget);
+      const val = target?.value?.trim() || "";
+      if (!val) {
+        toast("内容为空", "info");
+        return;
+      }
+      if (await copyText(val)) {
+        inputCopyBtn.innerHTML = ICONS.check;
+        inputCopyBtn.classList.add("is-copied");
+        toast("已复制到剪贴板", "ok");
+        setTimeout(() => {
+          inputCopyBtn.innerHTML = ICONS.copy;
+          inputCopyBtn.classList.remove("is-copied");
+        }, 1500);
+      } else {
+        toast("复制失败，请手动复制", "err");
+      }
+      return;
+    }
+
+    const copyEl = e.target.closest("[data-copy-text]");
+    if (copyEl) {
+      const val = copyEl.dataset.copyText || "";
+      if (!val) return;
+      if (await copyText(val)) {
+        copyEl.classList.add("is-copied");
+        toast(`已复制 ${val}`, "ok");
+        setTimeout(() => {
+          copyEl.classList.remove("is-copied");
+        }, 1200);
+      } else {
+        toast("复制失败", "err");
+      }
+    }
+  });
+
+  async function withButtonBusy(btn, fn) {
+    if (!btn) return fn();
+    const prevDisabled = btn.disabled;
+    btn.disabled = true;
+    btn.classList.add("is-busy");
+    try {
+      return await fn();
+    } finally {
+      btn.disabled = prevDisabled;
+      btn.classList.remove("is-busy");
+    }
+  }
+
+  let activeConfirmResolver = null;
+  function confirmDialog({ title = "确认操作", message = "", confirmText = "确认", danger = false } = {}) {
+    if (activeConfirmResolver) {
+      activeConfirmResolver(false);
+      activeConfirmResolver = null;
+    }
+    const modal = $("modal-confirm");
+    const okBtn = $("btn-confirm-ok");
+    $("confirm-title").textContent = title;
+    $("confirm-message").textContent = message;
+    okBtn.textContent = confirmText;
+    okBtn.classList.toggle("btn-danger", Boolean(danger));
+    okBtn.classList.toggle("btn-primary", !danger);
+    modal.classList.remove("hidden");
+    requestAnimationFrame(() => okBtn.focus());
+
+    return new Promise((resolve) => {
+      activeConfirmResolver = (accepted) => {
+        modal.classList.add("hidden");
+        activeConfirmResolver = null;
+        resolve(accepted);
+      };
+    });
+  }
+
+  $("btn-confirm-ok")?.addEventListener("click", () => activeConfirmResolver?.(true));
+  document.querySelectorAll("[data-confirm-cancel]").forEach((el) => {
+    el.addEventListener("click", () => activeConfirmResolver?.(false));
+  });
 
   function esc(val) {
     return String(val ?? "")
@@ -142,20 +269,25 @@
     const btn = $(btnId);
     if (!input || !hint || !btn) return;
 
-    const resetClear = () => {
+    const resetClear = (restoreSaved = false) => {
       delete input.dataset.clear;
-      hint.textContent = input.dataset.savedHint || "";
+      if (restoreSaved) {
+        input.value = input.dataset.savedValue || "";
+      }
+      hint.textContent = "";
       hint.classList.remove("text-danger");
       btn.textContent = "清空";
       btn.classList.remove("is-undo");
+      btn.classList.toggle("hidden", !input.value.trim());
     };
 
     btn.addEventListener("click", (e) => {
       e.preventDefault();
       if (input.dataset.clear === "1") {
-        resetClear();
+        resetClear(true);
       } else {
         input.dataset.clear = "1";
+        input.dataset.dirty = "1";
         input.value = "";
         hint.textContent = "保存后将清空";
         hint.classList.add("text-danger");
@@ -165,25 +297,48 @@
     });
 
     input.addEventListener("input", () => {
-      if (input.dataset.clear === "1") resetClear();
+      input.dataset.dirty = "1";
+      if (input.dataset.clear === "1") {
+        resetClear(false);
+      } else {
+        btn.classList.toggle("hidden", !input.value.trim());
+      }
     });
   }
 
-  function setTokenFieldState(inputId, hintId, btnId, hasToken, masked) {
+  function setTokenFieldState(inputId, hintId, btnId, opts = {}) {
+    const { hasToken = false, value = "", loading = false } = opts;
     const input = $(inputId);
     const hint = $(hintId);
     const btn = $(btnId);
     if (!input || !hint) return;
-    input.value = "";
     delete input.dataset.clear;
-    const savedHint = hasToken ? masked || "已配置" : "";
-    input.dataset.savedHint = savedHint;
-    hint.textContent = savedHint;
+    delete input.dataset.dirty;
+
+    if (loading) {
+      input.value = "";
+      input.dataset.loaded = "0";
+      input.dataset.savedValue = "";
+      hint.textContent = hasToken ? "加载中..." : "";
+      hint.classList.remove("text-danger");
+      if (btn) {
+        btn.textContent = "清空";
+        btn.classList.remove("is-undo");
+        btn.classList.toggle("hidden", !hasToken);
+      }
+      return;
+    }
+
+    const plain = value || "";
+    input.value = plain;
+    input.dataset.loaded = "1";
+    input.dataset.savedValue = plain;
+    hint.textContent = "";
     hint.classList.remove("text-danger");
     if (btn) {
       btn.textContent = "清空";
       btn.classList.remove("is-undo");
-      btn.classList.toggle("hidden", !hasToken);
+      btn.classList.toggle("hidden", !plain);
     }
   }
 
@@ -224,10 +379,31 @@
 
   document.addEventListener("keydown", (e) => {
     if (e.key === "Escape") {
+      if (activeConfirmResolver) {
+        activeConfirmResolver(false);
+        return;
+      }
+      const regionMenu = $("acc-region-menu");
+      if (regionMenu && !regionMenu.classList.contains("hidden")) {
+        closeRegionMenu();
+        return;
+      }
       document.querySelectorAll(".modal:not(.hidden)").forEach((m) => m.classList.add("hidden"));
       closeAllMenus(null);
+      setSidebarOpen(false);
     }
   });
+
+  function setSidebarOpen(open) {
+    const shell = $("app-shell");
+    if (!shell) return;
+    shell.classList.toggle("sidebar-open", Boolean(open));
+    $("btn-mobile-menu")?.setAttribute("aria-expanded", open ? "true" : "false");
+  }
+
+  $("btn-mobile-menu")?.addEventListener("click", () => setSidebarOpen(true));
+  $("btn-mobile-close")?.addEventListener("click", () => setSidebarOpen(false));
+  $("sidebar-backdrop")?.addEventListener("click", () => setSidebarOpen(false));
 
   // ---------- Auth ----------
   function showAuth(needsSetup) {
@@ -260,6 +436,9 @@
     try {
       const auth = await api("/api/auth/status");
       $("nav-version").textContent = `v${auth.version}`;
+      if (auth.username && $("sidebar-username")) {
+        $("sidebar-username").textContent = auth.username;
+      }
       if (auth.needs_setup) showAuth(true);
       else if (!auth.authenticated) showAuth(false);
       else enterApp();
@@ -276,7 +455,11 @@
     if (!state.pollTimer) {
       state.pollTimer = setInterval(() => {
         if (state.activeTab === "groups") {
-          if (!document.querySelector("#groups-container details.menu[open], .modal:not(.hidden)")) {
+          if (
+            state.draggingGroupId === null &&
+            !state.reorderingGroups &&
+            !document.querySelector("#groups-container details.menu[open], .modal:not(.hidden)")
+          ) {
             loadOverview(true);
           }
         } else if (state.activeTab === "logs") {
@@ -302,6 +485,9 @@
       });
       $("auth-password").value = "";
       $("auth-password-confirm").value = "";
+      if (username && $("sidebar-username")) {
+        $("sidebar-username").textContent = username;
+      }
       enterApp();
     } catch (err) {
       toast(err.message, "err");
@@ -318,6 +504,8 @@
   });
 
   // ---------- Tabs ----------
+  const TAB_TITLES = { groups: "轮换组", logs: "日志", settings: "设置" };
+
   function switchTab(tab) {
     state.activeTab = tab;
     document.querySelectorAll(".nav-item").forEach((btn) => {
@@ -329,6 +517,10 @@
     document.querySelectorAll(".tab-panel").forEach((panel) => {
       panel.classList.toggle("hidden", panel.id !== `tab-${tab}`);
     });
+    if ($("mobile-tab-title")) {
+      $("mobile-tab-title").textContent = TAB_TITLES[tab] || "CDT Panel";
+    }
+    setSidebarOpen(false);
     if (tab === "groups") loadOverview();
     if (tab === "logs") loadLogsView();
     if (tab === "settings") loadSettings();
@@ -339,16 +531,51 @@
     if (btn) switchTab(btn.dataset.tab);
   });
 
+  function scrollToGroupCard(gid) {
+    const el = document.querySelector(`[data-testid="group-${gid}"]`);
+    if (!el) return;
+    el.scrollIntoView({ behavior: "smooth", block: "start" });
+    el.classList.remove("is-highlighted");
+    void el.offsetWidth;
+    el.classList.add("is-highlighted");
+    setTimeout(() => el.classList.remove("is-highlighted"), 1200);
+  }
+
+  $("sidebar-endpoints-list")?.addEventListener("click", (e) => {
+    const btn = e.target.closest("button[data-jump-gid]");
+    if (!btn) return;
+    const gid = Number(btn.dataset.jumpGid);
+    setSidebarOpen(false);
+    if (state.activeTab !== "groups") {
+      switchTab("groups");
+      setTimeout(() => scrollToGroupCard(gid), 180);
+    } else {
+      scrollToGroupCard(gid);
+    }
+  });
+
   // ---------- Groups Overview ----------
   async function loadOverview(silent = false) {
+    const refreshBtn = !silent ? $("btn-refresh") : null;
+    refreshBtn?.classList.add("is-spinning");
     try {
       const data = await api("/api/overview");
       state.overview = data;
       renderOverview(data);
     } catch (err) {
       if (!silent) toast(err.message, "err");
+    } finally {
+      refreshBtn?.classList.remove("is-spinning");
     }
   }
+
+  $("bento-logs-card")?.addEventListener("click", () => switchTab("logs"));
+  $("bento-logs-card")?.addEventListener("keydown", (e) => {
+    if (e.key === "Enter" || e.key === " ") {
+      e.preventDefault();
+      switchTab("logs");
+    }
+  });
 
   function formatSchedule(acc, group) {
     if (group.schedule_mode === "round_robin_days") {
@@ -384,7 +611,46 @@
     return "";
   }
 
+  function renderSidebarEndpoints(groups) {
+    if ($("sidebar-group-count")) {
+      $("sidebar-group-count").textContent = String(groups.length);
+    }
+    if ($("sidebar-endpoints-count")) {
+      $("sidebar-endpoints-count").textContent = String(groups.length);
+    }
+    const list = $("sidebar-endpoints-list");
+    if (!list) return;
+    if (!groups.length) {
+      list.innerHTML = `<div class="sidebar-empty">暂无轮换组</div>`;
+      return;
+    }
+    list.innerHTML = groups
+      .map((g) => {
+        const mode = g.runtime_state?.mode;
+        const hasErr = (g.accounts || []).some((a) => Boolean(a.last_error));
+        const runningAcc = (g.accounts || []).find((a) => a.last_status === "Running");
+        let dotCls = "dot-muted";
+        if (!g.enabled) {
+          dotCls = "dot-muted";
+        } else if (mode === "circuit_breaker" || mode === "circuit_breaker_pending" || hasErr) {
+          dotCls = "dot-red";
+        } else if (mode === "failover" || g.manual_active_account_id != null) {
+          dotCls = "dot-orange";
+        } else if (runningAcc) {
+          dotCls = "dot-green dot-live";
+        }
+
+        return `
+        <button type="button" class="sidebar-ep-head" data-jump-gid="${g.id}" title="定位到 ${esc(g.name)}">
+          <span class="dot ${dotCls}" aria-hidden="true"></span>
+          <span class="sidebar-ep-name">${esc(g.name)}</span>
+        </button>`;
+      })
+      .join("");
+  }
+
   function renderOverview(data) {
+    renderSidebarEndpoints(data.groups || []);
     const s = data.stats;
     const totalUsed = Number(s.total_traffic_gb || 0);
     $("kpi-groups").textContent = s.group_count;
@@ -392,7 +658,7 @@
     $("kpi-running").textContent = s.running_instances;
     $("kpi-traffic").textContent = `${totalUsed.toFixed(2)} GiB`;
 
-    // Activity ring for monthly traffic ratio
+    // Monthly traffic quota meter
     let totalQuota = 0;
     let hasCircuitBreaker = false;
     for (const g of data.groups || []) {
@@ -403,11 +669,10 @@
       }
     }
     const trafficPct = totalQuota > 0 ? Math.min(100, Math.round((totalUsed / totalQuota) * 100)) : 0;
-    const ring = $("kpi-traffic-ring");
-    if (ring) {
-      const circ = 106.81;
-      ring.style.strokeDashoffset = String(circ * (1 - trafficPct / 100));
-      ring.classList.toggle("danger", hasCircuitBreaker || trafficPct >= 100);
+    const trafficBar = $("kpi-traffic-bar");
+    if (trafficBar) {
+      trafficBar.style.width = `${trafficPct}%`;
+      trafficBar.classList.toggle("danger", hasCircuitBreaker || trafficPct >= 100);
     }
     if ($("kpi-traffic-pct")) $("kpi-traffic-pct").textContent = `${trafficPct}%`;
 
@@ -426,21 +691,26 @@
       return;
     }
 
+    const totalGroups = data.groups.length;
     container.innerHTML = data.groups
-      .map((g) => {
-        const rs = g.runtime_state || {};
+      .map((g, idx) => {
+        const mode = g.runtime_state?.mode;
         const pinned = g.accounts.find((a) => a.id === g.manual_active_account_id);
-        const badge = groupBadgeInfo(g);
-        const metaPills = [];
-        if (g.cloudflare_enabled && g.cloudflare_record_name) {
-          metaPills.push(`<span class="meta-pill mono">${esc(g.cloudflare_record_name)}</span>`);
+        const hasErr = g.accounts.some((a) => Boolean(a.last_error));
+        const hasRunning = g.accounts.some((a) => a.last_status === "Running");
+        let groupDotCls = "dot-muted";
+        if (mode === "circuit_breaker" || mode === "circuit_breaker_pending" || hasErr) {
+          groupDotCls = "dot-red";
+        } else if (mode === "failover" || pinned) {
+          groupDotCls = "dot-orange";
+        } else if (g.enabled && hasRunning) {
+          groupDotCls = "dot-green dot-live";
         }
-        if (rs.active_ip) {
-          metaPills.push(`<span class="meta-pill mono">${esc(rs.active_ip)}</span>`);
-        }
-        if (rs.last_run_at) {
-          metaPills.push(`<span class="meta-pill mono">${esc(formatTimeShort(rs.last_run_at))}</span>`);
-        }
+
+        const domainPill =
+          g.cloudflare_enabled && g.cloudflare_record_name
+            ? `<button type="button" class="meta-pill meta-pill-copy mono" data-copy-text="${esc(g.cloudflare_record_name)}" title="点击复制域名">${esc(g.cloudflare_record_name)}</button>`
+            : "";
 
         const rowsHtml = g.accounts.length
           ? `<div class="account-rows">${g.accounts
@@ -451,27 +721,20 @@
                 const hasIssue = Boolean(a.last_error) || (th > 0 && used >= th);
                 const barCls = hasIssue ? "danger" : "ok";
 
-                let rowIconCls = "badge-slate";
-                let rowIconSvg = ICONS.moon;
+                let rowDotCls = "dot-muted";
                 let pillCls = "pill-muted";
-                let pillDot = "";
                 let statusText = a.last_status || "—";
 
                 if (a.last_error) {
-                  rowIconCls = "badge-red";
-                  rowIconSvg = ICONS.alert;
+                  rowDotCls = "dot-red";
                   pillCls = "pill-red";
-                  pillDot = `<span class="dot dot-red"></span>`;
                   statusText = "异常";
                 } else if (a.last_status === "Running") {
-                  rowIconCls = "badge-green";
-                  rowIconSvg = ICONS.server;
+                  rowDotCls = "dot-green dot-live";
                   pillCls = "pill-green";
-                  pillDot = `<span class="dot dot-green dot-live"></span>`;
                   statusText = "运行中";
                 } else if (a.last_status === "Stopped" && a.last_stopped_mode === "StopCharging") {
-                  rowIconCls = "badge-slate";
-                  rowIconSvg = ICONS.moon;
+                  rowDotCls = "dot-muted";
                   pillCls = "pill-muted";
                   statusText = "节省停机";
                 }
@@ -481,19 +744,25 @@
                 return `
                 <div class="account-row ${!a.enabled ? "is-disabled" : ""}" data-testid="account-row-${a.id}">
                   <div class="acc-primary">
-                    <span class="squircle-badge ${rowIconCls}" aria-hidden="true">${rowIconSvg}</span>
+                    <span class="dot acc-dot ${rowDotCls}" aria-hidden="true"></span>
                     <div class="acc-id-stack">
                       <div class="acc-name-line">
                         <span class="acc-label">${esc(a.label)}</span>
                         <span class="acc-prio">#${a.priority}</span>
                       </div>
-                      <span class="acc-sub-mono mono">${esc(a.instance_id)} · ${esc(a.region_id)}</span>
+                      <span class="acc-sub-mono mono">
+                        <span class="copyable-text" data-copy-text="${esc(a.instance_id)}" title="点击复制实例 ID">${esc(a.instance_id)}</span>
+                      </span>
                       ${a.last_error ? `<span class="acc-error-text" title="${esc(a.last_error)}">${esc(a.last_error)}</span>` : ""}
                     </div>
                   </div>
                   <div class="acc-net">
-                    <span class="acc-ip mono">${esc(a.last_public_ip || "—")}</span>
-                    <span class="status-pill ${pillCls}" title="${a.last_error ? esc(a.last_error) : ""}">${pillDot}${esc(statusText)}</span>
+                    ${
+                      a.last_public_ip
+                        ? `<span class="acc-ip copyable-text mono" data-copy-text="${esc(a.last_public_ip)}" title="点击复制 IP">${esc(a.last_public_ip)}</span>`
+                        : `<span class="acc-ip mono">—</span>`
+                    }
+                    <span class="status-pill ${pillCls}" title="${a.last_error ? esc(a.last_error) : ""}">${esc(statusText)}</span>
                   </div>
                   <div class="acc-traffic">
                     <div class="traffic-line">
@@ -503,8 +772,8 @@
                     <div class="traffic-bar"><div class="traffic-fill ${barCls}" style="width:${pct}%"></div></div>
                   </div>
                   <div class="row-actions">
-                    <button class="btn btn-tint-blue btn-pill btn-xs" data-act="pin" data-gid="${g.id}" data-aid="${a.id}" ${!a.enabled ? 'disabled title="请先启用该账号"' : ""}>切换</button>
-                    <button class="btn btn-soft btn-pill btn-xs" data-act="edit-acc" data-gid="${g.id}" data-aid="${a.id}">编辑</button>
+                    <button class="btn btn-outline btn-xs" data-act="pin" data-gid="${g.id}" data-aid="${a.id}" ${!a.enabled ? 'disabled title="请先启用该账号"' : ""}>切换</button>
+                    <button class="btn btn-ghost btn-xs" data-act="edit-acc" data-gid="${g.id}" data-aid="${a.id}">编辑</button>
                     <details class="menu">
                       <summary class="icon-pill icon-pill-xs" aria-label="更多操作">${ICONS.dots}</summary>
                       <div class="menu-list">
@@ -520,22 +789,28 @@
           : `<div class="empty-block">暂无账号</div>`;
 
         return `
-        <article class="group-block" data-testid="group-${g.id}">
+        <article class="group-block ${!g.enabled ? "is-disabled" : ""}" data-testid="group-${g.id}" data-gid="${g.id}">
           <header class="group-head">
             <div class="group-identity">
-              <span class="squircle-badge ${badge.cls}" aria-hidden="true">${badge.icon}</span>
-              <div class="group-info">
-                <div class="group-title-row">
-                  <h2 class="group-name">${esc(g.name)}</h2>
-                  ${groupAlertTag(g)}
-                </div>
-                ${metaPills.length ? `<div class="group-meta-row">${metaPills.join("")}</div>` : ""}
-              </div>
+              ${totalGroups > 1 ? `<span class="group-drag-handle" title="拖拽调整位置" aria-label="拖拽调整位置">${ICONS.grip}</span>` : ""}
+              <span class="dot group-dot ${groupDotCls}" aria-hidden="true"></span>
+              <h2 class="group-name">${esc(g.name)}</h2>
+              ${groupAlertTag(g)}
+              ${domainPill}
             </div>
             <div class="actions">
-              <button class="btn btn-soft btn-pill btn-sm" data-act="run-group" data-gid="${g.id}">巡检</button>
-              <button class="btn btn-soft btn-pill btn-sm" data-act="edit-group" data-gid="${g.id}">编辑</button>
-              <button class="btn btn-tint-blue btn-pill btn-sm" data-act="add-acc" data-gid="${g.id}">+ 账号</button>
+              ${
+                totalGroups > 1
+                  ? `<div class="order-seg" role="group" aria-label="调整位置">
+                      <button type="button" class="order-seg-btn" data-act="move-group-up" data-gid="${g.id}" title="上移" aria-label="上移" ${idx === 0 ? "disabled" : ""}>${ICONS.arrowUp}</button>
+                      <span class="order-seg-sep" aria-hidden="true"></span>
+                      <button type="button" class="order-seg-btn" data-act="move-group-down" data-gid="${g.id}" title="下移" aria-label="下移" ${idx === totalGroups - 1 ? "disabled" : ""}>${ICONS.arrowDown}</button>
+                    </div>`
+                  : ""
+              }
+              <button class="btn btn-ghost btn-sm" data-act="run-group" data-gid="${g.id}">巡检</button>
+              <button class="btn btn-ghost btn-sm" data-act="edit-group" data-gid="${g.id}">编辑</button>
+              <button class="btn btn-outline btn-sm" data-act="add-acc" data-gid="${g.id}">+ 账号</button>
               <details class="menu">
                 <summary class="icon-pill" aria-label="轮换组操作">${ICONS.dots}</summary>
                 <div class="menu-list">
@@ -562,6 +837,39 @@
       .join("");
   }
 
+  async function commitGroupOrder(newIds) {
+    if (state.reorderingGroups || !state.overview?.groups) return;
+    const currentIds = state.overview.groups.map((g) => g.id);
+    if (currentIds.length === newIds.length && currentIds.every((id, i) => id === newIds[i])) return;
+
+    const byId = new Map(state.overview.groups.map((g) => [g.id, g]));
+    const reordered = newIds.map((id) => byId.get(id)).filter(Boolean);
+    if (reordered.length !== state.overview.groups.length) return;
+
+    state.overview.groups = reordered;
+    renderOverview(state.overview);
+    state.reorderingGroups = true;
+
+    try {
+      const res = await api("/api/groups/reorder", {
+        method: "PUT",
+        body: JSON.stringify({ group_ids: newIds }),
+      });
+      if (Array.isArray(res.groups)) {
+        state.overview.groups = res.groups;
+        state.tplGroups = res.groups;
+        renderOverview(state.overview);
+        renderTemplateGroupSelector();
+      }
+      toast("轮换组位置已更新", "ok");
+    } catch (err) {
+      toast(err.message, "err");
+      loadOverview(true);
+    } finally {
+      state.reorderingGroups = false;
+    }
+  }
+
   $("groups-container").addEventListener("click", async (e) => {
     const btn = e.target.closest("button[data-act]");
     if (!btn) return;
@@ -571,10 +879,21 @@
     const aid = Number(btn.dataset.aid);
 
     try {
-      if (act === "run-group") {
-        const res = await api(`/api/groups/${gid}/run`, { method: "POST" });
-        toast(res.message || "已触发巡检", res.ok ? "ok" : "info");
-        setTimeout(() => loadOverview(true), 1200);
+      if (act === "move-group-up" || act === "move-group-down") {
+        const groups = state.overview?.groups || [];
+        const idx = groups.findIndex((x) => x.id === gid);
+        const targetIdx = act === "move-group-up" ? idx - 1 : idx + 1;
+        if (idx >= 0 && targetIdx >= 0 && targetIdx < groups.length) {
+          const newIds = groups.map((x) => x.id);
+          [newIds[idx], newIds[targetIdx]] = [newIds[targetIdx], newIds[idx]];
+          await commitGroupOrder(newIds);
+        }
+      } else if (act === "run-group") {
+        await withButtonBusy(btn, async () => {
+          const res = await api(`/api/groups/${gid}/run`, { method: "POST" });
+          toast(res.message || "已触发巡检", res.ok ? "ok" : "info");
+          setTimeout(() => loadOverview(true), 1200);
+        });
       } else if (act === "add-acc") {
         openAccountModal(gid, null);
       } else if (act === "edit-acc") {
@@ -582,52 +901,169 @@
         const a = g?.accounts.find((x) => x.id === aid);
         if (a) openAccountModal(gid, a);
       } else if (act === "del-acc") {
-        if (!confirm("删除该账号？")) return;
+        const ok = await confirmDialog({
+          title: "删除账号",
+          message: "确定删除该账号？删除后其调度时段也将一并移除。",
+          confirmText: "删除",
+          danger: true,
+        });
+        if (!ok) return;
         await api(`/api/accounts/${aid}`, { method: "DELETE" });
         toast("已删除", "ok");
         loadOverview();
       } else if (act === "test-acc") {
         toast("正在测试连接...", "info");
-        const res = await api(`/api/accounts/${aid}/test`, { method: "POST" });
-        toast(res.detail, res.ok ? "ok" : "err");
-        loadOverview(true);
+        await withButtonBusy(btn, async () => {
+          const res = await api(`/api/accounts/${aid}/test`, { method: "POST" });
+          toast(res.detail, res.ok ? "ok" : "err");
+          loadOverview(true);
+        });
       } else if (act === "pin") {
-        const res = await api(`/api/groups/${gid}/pin`, {
-          method: "POST",
-          body: JSON.stringify({ account_id: aid, run_immediately: true }),
+        await withButtonBusy(btn, async () => {
+          const res = await api(`/api/groups/${gid}/pin`, {
+            method: "POST",
+            body: JSON.stringify({ account_id: aid, run_immediately: true }),
+          });
+          toast(res.message || "已切换并锁定", res.triggered === false ? "info" : "ok");
+          loadOverview();
         });
-        toast(res.message || "已切换并锁定", res.triggered === false ? "info" : "ok");
-        loadOverview();
       } else if (act === "unpin") {
-        const res = await api(`/api/groups/${gid}/pin`, {
-          method: "POST",
-          body: JSON.stringify({ account_id: null, run_immediately: true }),
+        await withButtonBusy(btn, async () => {
+          const res = await api(`/api/groups/${gid}/pin`, {
+            method: "POST",
+            body: JSON.stringify({ account_id: null, run_immediately: true }),
+          });
+          toast(res.message || "已恢复自动轮换", res.triggered === false ? "info" : "ok");
+          loadOverview();
         });
-        toast(res.message || "已恢复自动轮换", res.triggered === false ? "info" : "ok");
-        loadOverview();
       } else if (act === "auto-split") {
-        await api(`/api/groups/${gid}/auto-split`, { method: "POST" });
-        toast("已均分 24 小时时段", "ok");
-        loadOverview();
+        await withButtonBusy(btn, async () => {
+          await api(`/api/groups/${gid}/auto-split`, { method: "POST" });
+          toast("已均分 24 小时时段", "ok");
+          loadOverview();
+        });
       } else if (act === "edit-group") {
         const g = state.overview.groups.find((x) => x.id === gid);
         if (g) openGroupModal(g);
       } else if (act === "del-group") {
-        if (!confirm("删除该轮换组及下属账号？")) return;
+        const g = state.overview?.groups.find((x) => x.id === gid);
+        const ok = await confirmDialog({
+          title: "删除轮换组",
+          message: `确定删除轮换组「${g?.name || gid}」及其下属全部账号？此操作不可撤销。`,
+          confirmText: "删除",
+          danger: true,
+        });
+        if (!ok) return;
         await api(`/api/groups/${gid}`, { method: "DELETE" });
         toast("已删除", "ok");
         loadOverview();
       } else if (act === "test-cf") {
-        const res = await api(`/api/groups/${gid}/test-cloudflare`, { method: "POST" });
-        toast(res.detail, res.ok ? "ok" : "err");
+        await withButtonBusy(btn, async () => {
+          const res = await api(`/api/groups/${gid}/test-cloudflare`, { method: "POST" });
+          toast(res.detail, res.ok ? "ok" : "err");
+        });
       } else if (act === "test-tg") {
-        const res = await api(`/api/groups/${gid}/test-telegram`, { method: "POST" });
-        toast(res.detail, res.ok ? "ok" : "err");
+        await withButtonBusy(btn, async () => {
+          const res = await api(`/api/groups/${gid}/test-telegram`, { method: "POST" });
+          toast(res.detail, res.ok ? "ok" : "err");
+        });
       }
     } catch (err) {
       toast(err.message, "err");
     }
   });
+
+  // Delegated HTML5 drag-and-drop for group reordering
+  (() => {
+    const container = $("groups-container");
+    const clearDragVisuals = () => {
+      container.querySelectorAll(".group-block").forEach((el) => {
+        el.draggable = false;
+        el.classList.remove("is-dragging", "drag-over-top", "drag-over-bottom");
+      });
+    };
+
+    container.addEventListener("pointerdown", (e) => {
+      const handle = e.target.closest(".group-drag-handle");
+      if (!handle) return;
+      const card = handle.closest(".group-block");
+      if (card) card.draggable = true;
+    });
+
+    container.addEventListener("pointerup", () => {
+      if (state.draggingGroupId === null) clearDragVisuals();
+    });
+
+    container.addEventListener("dragstart", (e) => {
+      const card = e.target.closest(".group-block");
+      if (!card || !card.draggable) {
+        e.preventDefault();
+        return;
+      }
+      state.draggingGroupId = Number(card.dataset.gid);
+      state.dragTarget = null;
+      closeAllMenus(null);
+      if (e.dataTransfer) {
+        e.dataTransfer.effectAllowed = "move";
+        e.dataTransfer.setData("text/plain", String(state.draggingGroupId));
+      }
+      requestAnimationFrame(() => card.classList.add("is-dragging"));
+    });
+
+    container.addEventListener("dragover", (e) => {
+      if (state.draggingGroupId === null) return;
+      e.preventDefault();
+      if (e.dataTransfer) e.dataTransfer.dropEffect = "move";
+      const target = e.target.closest(".group-block");
+      if (!target || Number(target.dataset.gid) === state.draggingGroupId) {
+        container.querySelectorAll(".drag-over-top, .drag-over-bottom").forEach((el) => {
+          el.classList.remove("drag-over-top", "drag-over-bottom");
+        });
+        state.dragTarget = null;
+        return;
+      }
+      const rect = target.getBoundingClientRect();
+      const placeAfter = e.clientY - rect.top > rect.height / 2;
+      container.querySelectorAll(".drag-over-top, .drag-over-bottom").forEach((el) => {
+        if (el !== target) el.classList.remove("drag-over-top", "drag-over-bottom");
+      });
+      target.classList.toggle("drag-over-top", !placeAfter);
+      target.classList.toggle("drag-over-bottom", placeAfter);
+      state.dragTarget = { gid: Number(target.dataset.gid), placeAfter };
+    });
+
+    container.addEventListener("dragleave", (e) => {
+      if (!e.relatedTarget || !container.contains(e.relatedTarget)) {
+        container.querySelectorAll(".drag-over-top, .drag-over-bottom").forEach((el) => {
+          el.classList.remove("drag-over-top", "drag-over-bottom");
+        });
+      }
+    });
+
+    container.addEventListener("drop", (e) => {
+      if (state.draggingGroupId === null) return;
+      e.preventDefault();
+      const draggedId = state.draggingGroupId;
+      const targetInfo = state.dragTarget;
+      state.draggingGroupId = null;
+      state.dragTarget = null;
+      clearDragVisuals();
+
+      if (!targetInfo || targetInfo.gid === draggedId || !state.overview?.groups) return;
+      const ids = state.overview.groups.map((g) => g.id).filter((id) => id !== draggedId);
+      const targetIdx = ids.indexOf(targetInfo.gid);
+      if (targetIdx < 0) return;
+      const insertIdx = targetInfo.placeAfter ? targetIdx + 1 : targetIdx;
+      ids.splice(insertIdx, 0, draggedId);
+      commitGroupOrder(ids);
+    });
+
+    container.addEventListener("dragend", () => {
+      state.draggingGroupId = null;
+      state.dragTarget = null;
+      clearDragVisuals();
+    });
+  })();
 
   // ---------- Modals ----------
   function openModal(id) {
@@ -635,8 +1071,17 @@
     modal.classList.remove("hidden");
     const body = modal.querySelector(".modal-body");
     if (body) body.scrollTop = 0;
+    requestAnimationFrame(() => {
+      const target = modal.querySelector(
+        'input:not([type="hidden"]):not([type="checkbox"]):not([disabled]), textarea:not([disabled])'
+      );
+      if (target && target.offsetParent !== null) target.focus();
+    });
   }
-  function closeModal(id) { $(id).classList.add("hidden"); }
+  function closeModal(id) {
+    if (id === "modal-account") closeRegionMenu();
+    $(id).classList.add("hidden");
+  }
 
   function syncRRFields() {
     $("grp-rr-row").classList.toggle("hidden", $("grp-schedule-mode").value !== "round_robin_days");
@@ -644,6 +1089,7 @@
   $("grp-schedule-mode").addEventListener("change", syncRRFields);
 
   function openGroupModal(group) {
+    const reqId = ++state.groupSecretReqId;
     $("modal-group-title").textContent = group ? `编辑轮换组 · ${group.name}` : "新建轮换组";
     $("grp-id").value = group ? group.id : "";
     $("grp-name").value = group ? group.name : "";
@@ -661,28 +1107,68 @@
     $("grp-cf-enabled").checked = group ? group.cloudflare_enabled : false;
     $("grp-cf-disclosure").open = !!(group && group.cloudflare_enabled);
     if ($("grp-adv-disclosure")) $("grp-adv-disclosure").open = false;
-    setTokenFieldState(
-      "grp-cf-token",
-      "grp-cf-token-hint",
-      "btn-clear-cf-token",
-      Boolean(group?.has_cloudflare_api_token),
-      group?.cloudflare_api_token_masked
-    );
+    setTokenFieldState("grp-cf-token", "grp-cf-token-hint", "btn-clear-cf-token", {
+      hasToken: Boolean(group?.has_cloudflare_api_token),
+      value: "",
+      loading: Boolean(group?.has_cloudflare_api_token),
+    });
     $("grp-cf-zone").value = group ? group.cloudflare_zone_id : "";
     $("grp-cf-record").value = group ? group.cloudflare_record_id : "";
     $("grp-cf-name").value = group ? group.cloudflare_record_name : "";
 
-    setTokenFieldState(
-      "grp-tg-token",
-      "grp-tg-token-hint",
-      "btn-clear-tg-token",
-      Boolean(group?.has_telegram_bot_token),
-      group?.telegram_bot_token_masked
-    );
+    setTokenFieldState("grp-tg-token", "grp-tg-token-hint", "btn-clear-tg-token", {
+      hasToken: Boolean(group?.has_telegram_bot_token),
+      value: "",
+      loading: Boolean(group?.has_telegram_bot_token),
+    });
     $("grp-tg-chat").value = group ? group.telegram_chat_id : "";
 
     syncRRFields();
     openModal("modal-group");
+
+    if (group) {
+      api(`/api/groups/${group.id}/secrets`)
+        .then((secrets) => {
+          if (
+            reqId !== state.groupSecretReqId ||
+            $("modal-group").classList.contains("hidden") ||
+            $("grp-id").value !== String(group.id)
+          ) {
+            return;
+          }
+          const applyPlain = (inputId, hintId, btnId, plain) => {
+            const input = $(inputId);
+            if (!input) return;
+            const val = plain || "";
+            if (input.dataset.dirty !== "1") {
+              setTokenFieldState(inputId, hintId, btnId, {
+                hasToken: Boolean(val),
+                value: val,
+                loading: false,
+              });
+            } else {
+              input.dataset.loaded = "1";
+              input.dataset.savedValue = val;
+            }
+          };
+          applyPlain("grp-cf-token", "grp-cf-token-hint", "btn-clear-cf-token", secrets.cloudflare_api_token);
+          applyPlain("grp-tg-token", "grp-tg-token-hint", "btn-clear-tg-token", secrets.telegram_bot_token);
+        })
+        .catch((err) => {
+          if (reqId !== state.groupSecretReqId) return;
+          if ($("grp-cf-token").dataset.dirty !== "1") {
+            $("grp-cf-token-hint").textContent = group.has_cloudflare_api_token
+              ? group.cloudflare_api_token_masked || "已配置"
+              : "";
+          }
+          if ($("grp-tg-token").dataset.dirty !== "1") {
+            $("grp-tg-token-hint").textContent = group.has_telegram_bot_token
+              ? group.telegram_bot_token_masked || "已配置"
+              : "";
+          }
+          toast(err.message, "err");
+        });
+    }
   }
 
   $("btn-new-group").addEventListener("click", () => openGroupModal(null));
@@ -728,17 +1214,20 @@
     const cfInput = $("grp-cf-token");
     const cfToken = cfInput.value.trim();
     if (cfInput.dataset.clear === "1") payload.cloudflare_api_token = "";
-    else if (cfToken || !id) payload.cloudflare_api_token = cfToken;
+    else if (cfInput.dataset.loaded === "1" || !id || cfToken) payload.cloudflare_api_token = cfToken;
 
     const tgInput = $("grp-tg-token");
     const tgToken = tgInput.value.trim();
     if (tgInput.dataset.clear === "1") payload.telegram_bot_token = "";
-    else if (tgToken || !id) payload.telegram_bot_token = tgToken;
+    else if (tgInput.dataset.loaded === "1" || !id || tgToken) payload.telegram_bot_token = tgToken;
 
+    const submitBtn = e.target.querySelector('button[type="submit"]');
     try {
-      await api(id ? `/api/groups/${id}` : "/api/groups", {
-        method: id ? "PUT" : "POST",
-        body: JSON.stringify(payload),
+      await withButtonBusy(submitBtn, async () => {
+        await api(id ? `/api/groups/${id}` : "/api/groups", {
+          method: id ? "PUT" : "POST",
+          body: JSON.stringify(payload),
+        });
       });
       toast("已保存", "ok");
       closeModal("modal-group");
@@ -749,6 +1238,255 @@
   });
 
   // Account Modal
+  const REGION_GROUPS = [
+    {
+      label: "亚太（含中国香港）",
+      items: [
+        { id: "cn-hongkong", note: "香港" },
+        { id: "ap-southeast-1", note: "新加坡" },
+        { id: "ap-northeast-1", note: "日本（东京）" },
+        { id: "ap-northeast-2", note: "韩国（首尔）" },
+        { id: "ap-southeast-3", note: "马来西亚（吉隆坡）" },
+        { id: "ap-southeast-8", note: "马来西亚（柔佛）" },
+        { id: "ap-southeast-5", note: "印度尼西亚（雅加达）" },
+        { id: "ap-southeast-6", note: "菲律宾（马尼拉）" },
+        { id: "ap-southeast-7", note: "泰国（曼谷）" },
+      ],
+    },
+    {
+      label: "中国内地",
+      items: [
+        { id: "cn-hangzhou", note: "华东1（杭州）" },
+        { id: "cn-shanghai", note: "华东2（上海）" },
+        { id: "cn-nanjing", note: "华东5（南京）" },
+        { id: "cn-fuzhou", note: "华东6（福州）" },
+        { id: "cn-wuhan-lr", note: "华中1（武汉）" },
+        { id: "cn-qingdao", note: "华北1（青岛）" },
+        { id: "cn-beijing", note: "华北2（北京）" },
+        { id: "cn-zhangjiakou", note: "华北3（张家口）" },
+        { id: "cn-huhehaote", note: "华北5（呼和浩特）" },
+        { id: "cn-wulanchabu", note: "华北6（乌兰察布）" },
+        { id: "cn-shenzhen", note: "华南1（深圳）" },
+        { id: "cn-heyuan", note: "华南2（河源）" },
+        { id: "cn-guangzhou", note: "华南3（广州）" },
+        { id: "cn-chengdu", note: "西南1（成都）" },
+      ],
+    },
+    {
+      label: "美洲",
+      items: [
+        { id: "us-west-1", note: "美国（硅谷）" },
+        { id: "us-east-1", note: "美国（弗吉尼亚）" },
+        { id: "na-south-1", note: "墨西哥" },
+        { id: "sa-east-1", note: "巴西（圣保罗）" },
+      ],
+    },
+    {
+      label: "欧洲",
+      items: [
+        { id: "eu-central-1", note: "德国（法兰克福）" },
+        { id: "eu-west-1", note: "英国（伦敦）" },
+        { id: "eu-west-2", note: "法国（巴黎）" },
+        { id: "eu-west-3", note: "荷兰（阿姆斯特丹）" },
+      ],
+    },
+    {
+      label: "中东",
+      items: [
+        { id: "me-east-1", note: "阿联酋（迪拜）" },
+        { id: "me-central-1", note: "沙特（利雅得）" },
+      ],
+    },
+  ];
+
+  let regionMenuMouseDownInside = false;
+
+  function renderRegionMenu(filterText) {
+    const menu = $("acc-region-menu");
+    const input = $("acc-region");
+    if (!menu || !input) return;
+
+    const q = (filterText || "").trim().toLowerCase();
+    const currentVal = input.value.trim();
+    const blocks = [];
+
+    for (const grp of REGION_GROUPS) {
+      const matched = q
+        ? grp.items.filter(
+            (item) =>
+              item.id.toLowerCase().includes(q) ||
+              item.note.toLowerCase().includes(q) ||
+              grp.label.toLowerCase().includes(q)
+          )
+        : grp.items;
+      if (!matched.length) continue;
+
+      const optsHtml = matched
+        .map((item) => {
+          const sel = item.id === currentVal;
+          return `<button type="button" class="combobox-option${sel ? " is-selected" : ""}" role="option" aria-selected="${sel}" data-region-id="${esc(item.id)}"><span class="combobox-opt-id">${esc(item.id)}</span><span class="combobox-opt-right"><span class="combobox-opt-note">${esc(item.note)}</span>${sel ? `<span class="combobox-opt-check" aria-hidden="true">${ICONS.check}</span>` : ""}</span></button>`;
+        })
+        .join("");
+
+      blocks.push(
+        `<div class="combobox-group"><div class="combobox-group-label">${esc(grp.label)}</div>${optsHtml}</div>`
+      );
+    }
+
+    if (!blocks.length && q) {
+      blocks.push(
+        `<div class="combobox-custom">将直接使用自定义地域 <code class="mono">${esc(input.value.trim())}</code></div>`
+      );
+    }
+    menu.innerHTML = blocks.join("");
+  }
+
+  function positionRegionMenu() {
+    const menu = $("acc-region-menu");
+    const input = $("acc-region");
+    if (!menu || !input || menu.classList.contains("hidden")) return;
+
+    const rect = input.getBoundingClientRect();
+    const width = Math.min(Math.max(rect.width, 260), window.innerWidth - 16);
+    const left = Math.min(Math.max(8, rect.left), Math.max(8, window.innerWidth - width - 8));
+    const spaceBelow = Math.max(0, window.innerHeight - rect.bottom - 10);
+    const spaceAbove = Math.max(0, rect.top - 10);
+    const openUpward = spaceBelow < 200 && spaceAbove > spaceBelow;
+    const maxHeight = Math.min(280, Math.max(120, openUpward ? spaceAbove : spaceBelow));
+
+    menu.style.width = `${width}px`;
+    menu.style.left = `${left}px`;
+    menu.style.maxHeight = `${maxHeight}px`;
+
+    if (openUpward) {
+      const menuHeight = Math.min(menu.scrollHeight || maxHeight, maxHeight);
+      menu.style.top = `${Math.max(8, rect.top - menuHeight - 5)}px`;
+    } else {
+      menu.style.top = `${rect.bottom + 5}px`;
+    }
+  }
+
+  function closeRegionMenu() {
+    const menu = $("acc-region-menu");
+    const combo = $("acc-region-combo");
+    const input = $("acc-region");
+    if (menu) menu.classList.add("hidden");
+    if (combo) combo.classList.remove("is-open");
+    if (input) input.setAttribute("aria-expanded", "false");
+  }
+
+  function openRegionMenu(showAll = false) {
+    const menu = $("acc-region-menu");
+    const combo = $("acc-region-combo");
+    const input = $("acc-region");
+    if (!menu || !combo || !input) return;
+
+    renderRegionMenu(showAll ? "" : input.value);
+    menu.classList.remove("hidden");
+    combo.classList.add("is-open");
+    input.setAttribute("aria-expanded", "true");
+    positionRegionMenu();
+
+    if (showAll) {
+      const selected = menu.querySelector(".combobox-option.is-selected");
+      if (selected) selected.scrollIntoView({ block: "nearest" });
+    }
+  }
+
+  function selectRegion(regionId) {
+    const input = $("acc-region");
+    if (!input) return;
+    input.value = regionId;
+    closeRegionMenu();
+  }
+
+  (() => {
+    const input = $("acc-region");
+    const toggle = $("acc-region-toggle");
+    const menu = $("acc-region-menu");
+    if (!input || !toggle || !menu) return;
+
+    input.addEventListener("focus", () => openRegionMenu(true));
+    input.addEventListener("click", () => {
+      if (menu.classList.contains("hidden")) openRegionMenu(true);
+    });
+    input.addEventListener("input", () => openRegionMenu(false));
+    input.addEventListener("blur", () => {
+      if (regionMenuMouseDownInside) return;
+      closeRegionMenu();
+    });
+
+    input.addEventListener("keydown", (e) => {
+      const isOpen = !menu.classList.contains("hidden");
+      if (e.key === "ArrowDown" || e.key === "ArrowUp") {
+        e.preventDefault();
+        if (!isOpen) {
+          openRegionMenu(true);
+          return;
+        }
+        const opts = Array.from(menu.querySelectorAll(".combobox-option"));
+        if (!opts.length) return;
+        const curIdx = opts.findIndex((el) => el.classList.contains("is-active"));
+        const fallbackIdx = opts.findIndex((el) => el.classList.contains("is-selected"));
+        let nextIdx;
+        if (curIdx >= 0) {
+          nextIdx = e.key === "ArrowDown" ? (curIdx + 1) % opts.length : (curIdx - 1 + opts.length) % opts.length;
+        } else if (fallbackIdx >= 0) {
+          nextIdx = fallbackIdx;
+        } else {
+          nextIdx = e.key === "ArrowDown" ? 0 : opts.length - 1;
+        }
+        opts.forEach((el) => el.classList.remove("is-active"));
+        opts[nextIdx].classList.add("is-active");
+        opts[nextIdx].scrollIntoView({ block: "nearest" });
+      } else if (e.key === "Enter" && isOpen) {
+        const active = menu.querySelector(".combobox-option.is-active");
+        if (active) {
+          e.preventDefault();
+          selectRegion(active.dataset.regionId || "");
+        }
+      } else if (e.key === "Escape" && isOpen) {
+        e.preventDefault();
+        e.stopPropagation();
+        closeRegionMenu();
+      }
+    });
+
+    toggle.addEventListener("mousedown", (e) => {
+      e.preventDefault();
+      if (menu.classList.contains("hidden")) {
+        input.focus();
+        openRegionMenu(true);
+      } else {
+        closeRegionMenu();
+      }
+    });
+
+    menu.addEventListener("mousedown", (e) => {
+      regionMenuMouseDownInside = true;
+      const opt = e.target.closest(".combobox-option");
+      if (opt) {
+        e.preventDefault();
+        selectRegion(opt.dataset.regionId || "");
+      }
+    });
+
+    window.addEventListener("mouseup", () => {
+      regionMenuMouseDownInside = false;
+    });
+
+    document.addEventListener("mousedown", (e) => {
+      if (menu.classList.contains("hidden")) return;
+      if (e.target.closest("#acc-region-combo") || e.target.closest("#acc-region-menu")) return;
+      closeRegionMenu();
+    });
+
+    window.addEventListener("resize", () => positionRegionMenu());
+    $("modal-account")?.querySelector(".modal-body")?.addEventListener("scroll", () => {
+      positionRegionMenu();
+    });
+  })();
+
   function addScheduleRow(rule = {}) {
     const row = document.createElement("div");
     row.className = "sched-row";
@@ -771,7 +1509,12 @@
 
   $("btn-add-schedule-row").addEventListener("click", () => addScheduleRow());
 
+  $("acc-sk").addEventListener("input", () => {
+    $("acc-sk").dataset.dirty = "1";
+  });
+
   function openAccountModal(groupId, account) {
+    const reqId = ++state.accountSecretReqId;
     $("modal-account-title").textContent = account ? account.label : "添加账号";
     $("acc-id").value = account ? account.id : "";
     $("acc-group-id").value = groupId;
@@ -780,10 +1523,15 @@
     $("acc-priority").value = account ? account.priority : (g?.accounts.length || 0) + 1;
     $("acc-enabled").checked = account ? account.enabled : true;
     $("acc-ak").value = account ? account.access_key_id : "";
-    $("acc-sk").value = "";
-    $("acc-sk").required = !account;
-    $("acc-sk-hint").textContent = account?.has_access_key_secret ? account.access_key_secret_masked : "";
-    $("acc-region").value = account ? account.region_id : "cn-hongkong";
+    const skInput = $("acc-sk");
+    delete skInput.dataset.dirty;
+    skInput.value = "";
+    skInput.required = !account;
+    skInput.placeholder = account ? "留空则保持原值" : "";
+    skInput.dataset.loaded = account ? "0" : "1";
+    $("acc-sk-hint").textContent = account?.has_access_key_secret ? "加载中..." : "";
+    $("acc-region").value = (account && account.region_id) ? account.region_id : "cn-hongkong";
+    closeRegionMenu();
     $("acc-instance").value = account ? account.instance_id : "";
     $("acc-threshold").value = account?.traffic_threshold_gb ?? "";
 
@@ -793,6 +1541,33 @@
       : [{ start_time: "00:00", end_time: "12:00", weekdays: "1,2,3,4,5,6,7", days_of_month: "*" }];
     rules.forEach((r) => addScheduleRow(r));
     openModal("modal-account");
+
+    if (account) {
+      api(`/api/accounts/${account.id}/secrets`)
+        .then((secrets) => {
+          if (
+            reqId !== state.accountSecretReqId ||
+            $("modal-account").classList.contains("hidden") ||
+            $("acc-id").value !== String(account.id)
+          ) {
+            return;
+          }
+          if (skInput.dataset.dirty !== "1") {
+            skInput.value = secrets.access_key_secret || "";
+          }
+          skInput.dataset.loaded = "1";
+          $("acc-sk-hint").textContent = "";
+        })
+        .catch((err) => {
+          if (reqId !== state.accountSecretReqId) return;
+          if (skInput.dataset.dirty !== "1") {
+            $("acc-sk-hint").textContent = account.has_access_key_secret
+              ? account.access_key_secret_masked || ""
+              : "";
+          }
+          toast(err.message, "err");
+        });
+    }
   }
 
   $("account-form").addEventListener("submit", async (e) => {
@@ -828,7 +1603,7 @@
       priority: Number($("acc-priority").value) || 1,
       enabled: $("acc-enabled").checked,
       access_key_id: $("acc-ak").value.trim(),
-      region_id: $("acc-region").value.trim(),
+      region_id: $("acc-region").value.trim().split(/\s+/)[0],
       instance_id: $("acc-instance").value.trim(),
       traffic_threshold_gb: thRaw ? Number(thRaw) : null,
       schedules,
@@ -836,10 +1611,13 @@
     const sk = $("acc-sk").value.trim();
     if (sk) payload.access_key_secret = sk;
 
+    const submitBtn = e.target.querySelector('button[type="submit"]');
     try {
-      await api(id ? `/api/accounts/${id}` : `/api/groups/${gid}/accounts`, {
-        method: id ? "PUT" : "POST",
-        body: JSON.stringify(payload),
+      await withButtonBusy(submitBtn, async () => {
+        await api(id ? `/api/accounts/${id}` : `/api/groups/${gid}/accounts`, {
+          method: id ? "PUT" : "POST",
+          body: JSON.stringify(payload),
+        });
       });
       toast("已保存", "ok");
       closeModal("modal-account");
@@ -851,13 +1629,16 @@
 
   $("import-form").addEventListener("submit", async (e) => {
     e.preventDefault();
+    const submitBtn = e.target.querySelector('button[type="submit"]');
     try {
-      await api("/api/groups/import-env", {
-        method: "POST",
-        body: JSON.stringify({
-          group_name: $("imp-group-name").value.trim(),
-          env_text: $("imp-env-text").value,
-        }),
+      await withButtonBusy(submitBtn, async () => {
+        await api("/api/groups/import-env", {
+          method: "POST",
+          body: JSON.stringify({
+            group_name: $("imp-group-name").value.trim(),
+            env_text: $("imp-env-text").value,
+          }),
+        });
       });
       toast("导入完成", "ok");
       closeModal("modal-import");
@@ -908,6 +1689,8 @@
   async function loadLogsView(isAutoPoll = false) {
     const autoPoll = isAutoPoll === true;
     if (autoPoll && hasSelectionInLogs()) return;
+    const refreshBtn = !autoPoll ? $("btn-refresh-logs-view") : null;
+    refreshBtn?.classList.add("is-spinning");
     const level = $("log-level-select").value;
     try {
       if (state.logMode === "events") {
@@ -922,12 +1705,11 @@
           .map((ev) => {
             const isErr = ev.level === "ERROR";
             const isWarn = ev.level === "WARNING";
-            const badgeCls = isErr ? "badge-red" : isWarn ? "badge-orange" : "badge-blue";
-            const iconSvg = isErr ? ICONS.alert : isWarn ? ICONS.gauge : ICONS.swap;
+            const dotCls = isErr ? "dot-red" : isWarn ? "dot-orange" : "dot-green";
             const detailCls = isErr ? "error" : isWarn ? "warn" : "";
             return `
             <div class="event-row">
-              <span class="squircle-icon ${badgeCls}" aria-hidden="true">${iconSvg}</span>
+              <span class="event-dot-col" aria-hidden="true"><span class="dot ${dotCls}"></span></span>
               <div class="event-content">
                 <div class="event-top">
                   <span class="event-summary">${esc(ev.summary)}</span>
@@ -955,17 +1737,31 @@
       }
     } catch (err) {
       if (!autoPoll) toast(err.message, "err");
+    } finally {
+      refreshBtn?.classList.remove("is-spinning");
     }
   }
 
   $("btn-clear-logs-view").addEventListener("click", async () => {
     try {
       if (state.logMode === "events") {
-        if (!confirm("清空事件记录？")) return;
+        const ok = await confirmDialog({
+          title: "清空事件记录",
+          message: "确定清空所有历史事件记录？",
+          confirmText: "清空",
+          danger: true,
+        });
+        if (!ok) return;
         await api("/api/events", { method: "DELETE" });
         toast("已清空", "ok");
       } else {
-        if (!confirm("清空磁盘日志？")) return;
+        const ok = await confirmDialog({
+          title: "清空磁盘日志",
+          message: "确定清空所有磁盘运行日志文件？",
+          confirmText: "清空",
+          danger: true,
+        });
+        if (!ok) return;
         const res = await api("/api/logs", { method: "DELETE" });
         toast(`已释放 ${formatBytes(res.freed_bytes)}`, "ok");
       }
@@ -978,22 +1774,24 @@
   // ---------- Settings, Templates & Updater ----------
   async function loadSettings() {
     try {
-      const [settings, upd, templates, groups] = await Promise.all([
+      const [settings, secrets, upd, templates, groups] = await Promise.all([
         api("/api/settings"),
+        api("/api/settings/secrets"),
         api("/api/updater/status"),
         api("/api/templates"),
         api("/api/groups"),
       ]);
-      setTokenFieldState(
-        "set-tg-token",
-        "set-tg-token-hint",
-        "btn-clear-global-tg-token",
-        Boolean(settings.has_global_telegram_bot_token),
-        settings.global_telegram_bot_token_masked
-      );
+      setTokenFieldState("set-tg-token", "set-tg-token-hint", "btn-clear-global-tg-token", {
+        hasToken: Boolean(settings.has_global_telegram_bot_token),
+        value: secrets.global_telegram_bot_token || "",
+        loading: false,
+      });
       $("set-tg-chat-id").value = settings.global_telegram_chat_id || "";
       $("set-event-retention").value = settings.event_retention_count || 2000;
       $("pwd-new-user").value = settings.admin_username || "admin";
+      if ($("sidebar-username")) {
+        $("sidebar-username").textContent = settings.admin_username || "admin";
+      }
 
       state.tplGroups = groups || [];
       renderTemplateGroupSelector();
@@ -1221,7 +2019,13 @@
   });
 
   $("btn-apply-update").addEventListener("click", async () => {
-    if (!confirm("拉取最新版本并重启？")) return;
+    const ok = await confirmDialog({
+      title: "应用更新",
+      message: "将拉取最新版本并自动重启服务，期间面板会短暂断开。",
+      confirmText: "立即更新",
+      danger: false,
+    });
+    if (!ok) return;
     const btn = $("btn-apply-update");
     btn.disabled = true;
     try {
@@ -1237,15 +2041,18 @@
 
   $("tg-settings-form").addEventListener("submit", async (e) => {
     e.preventDefault();
+    const submitBtn = e.target.querySelector('button[type="submit"]');
     const payload = {
       global_telegram_chat_id: $("set-tg-chat-id").value.trim(),
     };
     const tokInput = $("set-tg-token");
     const tok = tokInput.value.trim();
     if (tokInput.dataset.clear === "1") payload.global_telegram_bot_token = "";
-    else if (tok) payload.global_telegram_bot_token = tok;
+    else if (tokInput.dataset.loaded === "1" || tok) payload.global_telegram_bot_token = tok;
     try {
-      await api("/api/settings", { method: "PUT", body: JSON.stringify(payload) });
+      await withButtonBusy(submitBtn, async () => {
+        await api("/api/settings", { method: "PUT", body: JSON.stringify(payload) });
+      });
       toast("已保存", "ok");
       loadSettings();
     } catch (err) {
@@ -1255,11 +2062,14 @@
 
   $("retention-settings-form").addEventListener("submit", async (e) => {
     e.preventDefault();
+    const submitBtn = e.target.querySelector('button[type="submit"]');
     const count = Number($("set-event-retention").value) || 2000;
     try {
-      await api("/api/settings", {
-        method: "PUT",
-        body: JSON.stringify({ event_retention_count: count }),
+      await withButtonBusy(submitBtn, async () => {
+        await api("/api/settings", {
+          method: "PUT",
+          body: JSON.stringify({ event_retention_count: count }),
+        });
       });
       toast("已保存", "ok");
       loadSettings();
@@ -1269,9 +2079,12 @@
   });
 
   $("btn-test-global-tg").addEventListener("click", async () => {
+    const btn = $("btn-test-global-tg");
     try {
-      const res = await api("/api/settings/test-telegram", { method: "POST" });
-      toast(res.detail, res.ok ? "ok" : "err");
+      await withButtonBusy(btn, async () => {
+        const res = await api("/api/settings/test-telegram", { method: "POST" });
+        toast(res.detail, res.ok ? "ok" : "err");
+      });
     } catch (err) {
       toast(err.message, "err");
     }
@@ -1279,15 +2092,21 @@
 
   $("password-form").addEventListener("submit", async (e) => {
     e.preventDefault();
+    const submitBtn = e.target.querySelector('button[type="submit"]');
     try {
-      await api("/api/auth/change-password", {
-        method: "POST",
-        body: JSON.stringify({
-          current_password: $("pwd-current").value,
-          new_username: $("pwd-new-user").value.trim() || null,
-          new_password: $("pwd-new-pass").value,
-        }),
-      });
+      const res = await withButtonBusy(submitBtn, () =>
+        api("/api/auth/change-password", {
+          method: "POST",
+          body: JSON.stringify({
+            current_password: $("pwd-current").value,
+            new_username: $("pwd-new-user").value.trim() || null,
+            new_password: $("pwd-new-pass").value,
+          }),
+        })
+      );
+      if (res.username && $("sidebar-username")) {
+        $("sidebar-username").textContent = res.username;
+      }
       $("pwd-current").value = "";
       $("pwd-new-pass").value = "";
       toast("密码已更新", "ok");

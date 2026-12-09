@@ -1688,3 +1688,229 @@ def test_frontend_app_js_syntax_check():
     app_js = Path(__file__).resolve().parent.parent / "app" / "static" / "app.js"
     res = subprocess.run([node_bin, "--check", str(app_js)], capture_output=True, text=True, check=False)
     assert res.returncode == 0, f"app.js syntax error: {res.stderr}"
+
+
+def test_secret_reveal_endpoints_and_frontend_plaintext_token_inputs(tmp_path: Path):
+    cfg = _make_runtime(tmp_path)
+    app = main_mod.create_app(runtime=cfg, start_scheduler=False)
+    client = TestClient(app)
+    assert client.post("/api/auth/setup", json={"username": "admin", "password": "secret-password"}).status_code == 200
+
+    # Seed global telegram token, group secrets, and account access key secret
+    assert client.put("/api/settings", json={"global_telegram_bot_token": "123456:GLOBAL-BOT-SECRET"}).status_code == 200
+    g = client.post(
+        "/api/groups",
+        json={
+            "name": "Secret Group",
+            "cloudflare_enabled": True,
+            "cloudflare_api_token": "cf-plain-token-abc",
+            "telegram_bot_token": "tg-group-plain-xyz",
+        },
+    ).json()
+    acc = client.post(
+        f"/api/groups/{g['id']}/accounts",
+        json={
+            "label": "hk1",
+            "priority": 1,
+            "access_key_id": "LTAI_PLAIN",
+            "access_key_secret": "SK_PLAIN_999",
+            "region_id": "cn-hongkong",
+            "instance_id": "i-plain",
+        },
+    ).json()
+
+    # Standard endpoints continue masking/omitting raw secrets
+    assert "access_key_secret" not in acc
+    assert "cloudflare_api_token" not in g
+    assert "telegram_bot_token" not in g
+    pub_settings = client.get("/api/settings").json()
+    assert "global_telegram_bot_token" not in pub_settings
+
+    # Authenticated reveal endpoints return exact plaintext values
+    assert client.get("/api/settings/secrets").json() == {
+        "global_telegram_bot_token": "123456:GLOBAL-BOT-SECRET"
+    }
+    assert client.get(f"/api/groups/{g['id']}/secrets").json() == {
+        "cloudflare_api_token": "cf-plain-token-abc",
+        "telegram_bot_token": "tg-group-plain-xyz",
+    }
+    assert client.get(f"/api/accounts/{acc['id']}/secrets").json() == {
+        "access_key_secret": "SK_PLAIN_999"
+    }
+
+    # Unknown IDs return 404
+    assert client.get("/api/groups/99999/secrets").status_code == 404
+    assert client.get("/api/accounts/99999/secrets").status_code == 404
+
+    # Unauthenticated requests are rejected with 401
+    unauth = TestClient(app)
+    assert unauth.get("/api/settings/secrets").status_code == 401
+    assert unauth.get(f"/api/groups/{g['id']}/secrets").status_code == 401
+    assert unauth.get(f"/api/accounts/{acc['id']}/secrets").status_code == 401
+
+    # Verify frontend HTML token inputs are plaintext and password-manager-isolated
+    html_text = client.get("/").text
+
+    class _FormAndInputCollector(HTMLParser):
+        def __init__(self) -> None:
+            super().__init__()
+            self.inputs_by_id: Dict[str, Dict[str, Optional[str]]] = {}
+            self.forms_by_id: Dict[str, Dict[str, Optional[str]]] = {}
+            self.password_input_ids: set[str] = set()
+
+        def handle_starttag(self, tag: str, attrs: List[tuple[str, Optional[str]]]) -> None:
+            attr_map = {k.lower(): v for k, v in attrs}
+            if tag.lower() == "input":
+                if attr_map.get("id"):
+                    self.inputs_by_id[attr_map["id"]] = attr_map
+                    if attr_map.get("type") == "password":
+                        self.password_input_ids.add(attr_map["id"])
+            elif tag.lower() == "form" and attr_map.get("id"):
+                self.forms_by_id[attr_map["id"]] = attr_map
+
+    parsed = _FormAndInputCollector()
+    parsed.feed(html_text)
+
+    for token_id in ("set-tg-token", "grp-cf-token", "grp-tg-token", "acc-sk"):
+        attrs = parsed.inputs_by_id[token_id]
+        assert attrs.get("type") == "text"
+        assert attrs.get("autocomplete") == "off"
+        assert attrs.get("data-lpignore") == "true"
+
+    assert parsed.password_input_ids == {
+        "auth-password",
+        "auth-password-confirm",
+        "pwd-current",
+        "pwd-new-pass",
+    }
+    assert parsed.inputs_by_id["pwd-current"].get("autocomplete") == "current-password"
+    assert parsed.inputs_by_id["pwd-new-user"].get("autocomplete") == "username"
+    assert parsed.inputs_by_id["pwd-new-pass"].get("autocomplete") == "new-password"
+
+    for non_auth_form in (
+        "tg-settings-form",
+        "tpl-form",
+        "retention-settings-form",
+        "group-form",
+        "account-form",
+        "import-form",
+    ):
+        assert parsed.forms_by_id[non_auth_form].get("autocomplete") == "off"
+
+
+def test_group_reorder_api_and_legacy_sort_order_migration(tmp_path: Path):
+    client = _make_authed_client(tmp_path)
+
+    g1 = client.post("/api/groups", json={"name": "Group-1"}).json()
+    g2 = client.post("/api/groups", json={"name": "Group-2"}).json()
+    g3 = client.post("/api/groups", json={"name": "Group-3"}).json()
+    assert [g["id"] for g in client.get("/api/groups").json()] == [g1["id"], g2["id"], g3["id"]]
+
+    # Reorder to [g3, g1, g2]
+    res = client.put("/api/groups/reorder", json={"group_ids": [g3["id"], g1["id"], g2["id"]]})
+    assert res.status_code == 200
+    assert [g["id"] for g in res.json()["groups"]] == [g3["id"], g1["id"], g2["id"]]
+    assert [g["id"] for g in client.get("/api/groups").json()] == [g3["id"], g1["id"], g2["id"]]
+    assert [g["id"] for g in client.get("/api/overview").json()["groups"]] == [g3["id"], g1["id"], g2["id"]]
+
+    # Newly created group appends at the end
+    g4 = client.post("/api/groups", json={"name": "Group-4"}).json()
+    assert [g["id"] for g in client.get("/api/groups").json()] == [g3["id"], g1["id"], g2["id"], g4["id"]]
+
+    # Validation errors on duplicate / unknown group IDs
+    assert client.put("/api/groups/reorder", json={"group_ids": [g1["id"], g1["id"]]}).status_code == 400
+    assert client.put("/api/groups/reorder", json={"group_ids": [g1["id"], 99999]}).status_code == 400
+
+    # Legacy DB without sort_order column migrates cleanly and preserves insertion order
+    import sqlite3
+
+    legacy_db_path = tmp_path / "legacy.db"
+    conn = sqlite3.connect(str(legacy_db_path))
+    conn.executescript(
+        """
+        CREATE TABLE rotation_groups (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            name TEXT NOT NULL UNIQUE,
+            enabled INTEGER NOT NULL DEFAULT 1,
+            timezone TEXT NOT NULL DEFAULT 'Asia/Shanghai',
+            schedule_mode TEXT NOT NULL DEFAULT 'time_rules',
+            round_robin_days INTEGER NOT NULL DEFAULT 1,
+            round_robin_anchor TEXT NOT NULL DEFAULT '2026-01-01',
+            check_interval_seconds INTEGER NOT NULL DEFAULT 60,
+            verify_timeout_seconds INTEGER NOT NULL DEFAULT 600,
+            poll_seconds INTEGER NOT NULL DEFAULT 15,
+            default_traffic_threshold_gb REAL NOT NULL DEFAULT 188.0,
+            dns_grace_seconds INTEGER NOT NULL DEFAULT 180,
+            healthcheck_port INTEGER NOT NULL DEFAULT 0,
+            healthcheck_timeout_seconds INTEGER NOT NULL DEFAULT 5,
+            cloudflare_enabled INTEGER NOT NULL DEFAULT 0,
+            cloudflare_api_token TEXT NOT NULL DEFAULT '',
+            cloudflare_zone_id TEXT NOT NULL DEFAULT '',
+            cloudflare_record_id TEXT NOT NULL DEFAULT '',
+            cloudflare_record_name TEXT NOT NULL DEFAULT '',
+            telegram_bot_token TEXT NOT NULL DEFAULT '',
+            telegram_chat_id TEXT NOT NULL DEFAULT '',
+            manual_active_account_id INTEGER,
+            runtime_state_json TEXT NOT NULL DEFAULT '{}',
+            created_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL
+        );
+        INSERT INTO rotation_groups (name, created_at, updated_at) VALUES ('Legacy-A', '2026-01-01', '2026-01-01');
+        INSERT INTO rotation_groups (name, created_at, updated_at) VALUES ('Legacy-B', '2026-01-01', '2026-01-01');
+        """
+    )
+    conn.commit()
+    conn.close()
+
+    migrated_db = Database(legacy_db_path, SecretBox(tmp_path / "legacy.key"))
+    groups = migrated_db.list_groups()
+    assert [(g["name"], g["sort_order"]) for g in groups] == [("Legacy-A", 1), ("Legacy-B", 2)]
+
+
+def test_account_region_select_values_are_pure_ids_and_include_cn_and_intl():
+    import re
+
+    static_dir = Path(__file__).resolve().parent.parent / "app" / "static"
+    html = (static_dir / "index.html").read_text(encoding="utf-8")
+    js = (static_dir / "app.js").read_text(encoding="utf-8")
+
+    assert 'id="acc-region"' in html and 'role="combobox"' in html
+    assert 'id="acc-region-menu"' in html
+
+    pairs = re.findall(r'\{\s*id:\s*"([^"]+)"\s*,\s*note:\s*"([^"]+)"\s*\}', js)
+    assert len(pairs) >= 30
+
+    values: set[str] = set()
+    for val, note in pairs:
+        assert re.fullmatch(r"[a-z]{2}-[a-z0-9-]+", val), f"Region ID must not include annotations: {val!r}"
+        assert note.strip(), f"Region {val!r} should have a Chinese note"
+        assert val not in values, f"Duplicate region entry: {val!r}"
+        values.add(val)
+
+    for expected_cn in ("cn-hangzhou", "cn-shanghai", "cn-beijing", "cn-shenzhen", "cn-guangzhou", "cn-chengdu"):
+        assert expected_cn in values
+
+    for expected_intl in ("cn-hongkong", "ap-southeast-1", "ap-northeast-1", "us-west-1", "eu-central-1", "me-east-1"):
+        assert expected_intl in values
+
+
+def test_flag_font_black_logo_and_monochrome_combobox_selection():
+    import re
+
+    static_dir = Path(__file__).resolve().parent.parent / "app" / "static"
+    font_path = static_dir / "fonts" / "TwemojiCountryFlags.woff2"
+    assert font_path.exists(), "Missing self-hosted TwemojiCountryFlags.woff2"
+    assert font_path.read_bytes()[:4] == b"wOF2"
+
+    styles = (static_dir / "styles.css").read_text(encoding="utf-8")
+    assert '"Twemoji Country Flags"' in styles
+    assert "/static/fonts/TwemojiCountryFlags.woff2" in styles
+
+    logo = (static_dir / "logo.svg").read_text(encoding="utf-8")
+    assert "#1D1D1F" in logo
+    assert "#007AFF" not in logo
+
+    selected_block = re.search(r"\.combobox-option\.is-selected\s*\{([^}]*)\}", styles)
+    assert selected_block is not None
+    assert "--accent" not in selected_block.group(1)
+

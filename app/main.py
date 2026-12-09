@@ -117,6 +117,10 @@ class PinAccountPayload(BaseModel):
     run_immediately: bool = True
 
 
+class ReorderGroupsPayload(BaseModel):
+    group_ids: List[int] = Field(min_length=1)
+
+
 class ImportEnvPayload(BaseModel):
     group_name: str = Field(min_length=1, max_length=100)
     env_text: str = Field(min_length=10)
@@ -389,6 +393,20 @@ def create_app(
         )
         return group
 
+    @app.put("/api/groups/reorder")
+    def reorder_groups(
+        payload: ReorderGroupsPayload,
+        _: Dict[str, Any] = Depends(require_auth),
+    ) -> Dict[str, Any]:
+        try:
+            groups = db.reorder_groups(payload.group_ids)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+        running_groups = runner.get_running_groups()
+        for g in groups:
+            g["is_running_check"] = g["id"] in running_groups
+        return {"ok": True, "groups": groups}
+
     @app.get("/api/groups/{group_id}")
     def get_group(group_id: int, _: Dict[str, Any] = Depends(require_auth)) -> Dict[str, Any]:
         group = db.get_group(group_id, include_secrets=False)
@@ -396,6 +414,16 @@ def create_app(
             raise HTTPException(status_code=404, detail="轮换组不存在")
         group["is_running_check"] = runner.is_group_running(group_id)
         return group
+
+    @app.get("/api/groups/{group_id}/secrets")
+    def get_group_secrets(group_id: int, _: Dict[str, Any] = Depends(require_auth)) -> Dict[str, Any]:
+        group = db.get_group(group_id, include_secrets=True)
+        if not group:
+            raise HTTPException(status_code=404, detail="轮换组不存在")
+        return {
+            "cloudflare_api_token": group["cloudflare_api_token"],
+            "telegram_bot_token": group["telegram_bot_token"],
+        }
 
     @app.put("/api/groups/{group_id}")
     def update_group(
@@ -553,6 +581,13 @@ def create_app(
             raise HTTPException(status_code=404, detail="账号不存在")
         return {"ok": True}
 
+    @app.get("/api/accounts/{account_id}/secrets")
+    def get_account_secrets(account_id: int, _: Dict[str, Any] = Depends(require_auth)) -> Dict[str, Any]:
+        acc = db.get_account(account_id, include_secrets=True)
+        if not acc:
+            raise HTTPException(status_code=404, detail="账号不存在")
+        return {"access_key_secret": acc["access_key_secret"]}
+
     @app.post("/api/accounts/{account_id}/test")
     def test_account(account_id: int, _: Dict[str, Any] = Depends(require_auth)) -> Dict[str, Any]:
         acc = db.get_account(account_id, include_secrets=True)
@@ -653,6 +688,12 @@ def create_app(
     @app.get("/api/settings")
     def get_settings(_: Dict[str, Any] = Depends(require_auth)) -> Dict[str, Any]:
         return db.get_public_settings()
+
+    @app.get("/api/settings/secrets")
+    def get_settings_secrets(_: Dict[str, Any] = Depends(require_auth)) -> Dict[str, Any]:
+        return {
+            "global_telegram_bot_token": db.get_setting("global_telegram_bot_token", ""),
+        }
 
     @app.put("/api/settings")
     def update_settings(

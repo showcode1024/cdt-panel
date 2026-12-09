@@ -68,7 +68,7 @@
               <rect x="4.5" y="9" width="11" height="7.5" rx="2.5" stroke="currentColor" stroke-width="1.6"/>
               <path d="M7 9V6.8a3 3 0 0 1 6 0V9" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/>
             </svg>
-            <input id="auth-password-confirm" type="password" minlength="6" />
+            <input id="auth-password-confirm" type="password" minlength="6" autocomplete="new-password" />
           </div>
         </div>
 
@@ -84,9 +84,32 @@
 
   <!-- App Shell -->
   <div id="app-shell" class="app-shell hidden">
-    <div class="topbar-wrap">
-      <header class="topbar">
-        <div class="topbar-left">
+    <header class="mobile-bar">
+      <button id="btn-mobile-menu" type="button" class="icon-pill icon-pill-sm" aria-label="打开导航菜单" aria-expanded="false">
+        <svg viewBox="0 0 20 20" fill="none" aria-hidden="true">
+          <path d="M3.5 5.5h13M3.5 10h13M3.5 14.5h13" stroke="currentColor" stroke-width="1.75" stroke-linecap="round"/>
+        </svg>
+      </button>
+      <span class="brand">
+        <span class="app-icon app-icon-sm" aria-hidden="true">
+          <svg viewBox="0 0 36 36" fill="none">
+            <path d="M10.5 16A8 8 0 0 1 24.6 12.8" stroke="currentColor" stroke-width="2.8" stroke-linecap="round"/>
+            <path d="M25.2 9.4V13.4H21.2" stroke="currentColor" stroke-width="2.8" stroke-linecap="round" stroke-linejoin="round"/>
+            <path d="M25.5 20A8 8 0 0 1 11.4 23.2" stroke="currentColor" stroke-width="2.8" stroke-linecap="round"/>
+            <path d="M10.8 26.6V22.6H14.8" stroke="currentColor" stroke-width="2.8" stroke-linecap="round" stroke-linejoin="round"/>
+            <circle cx="18" cy="18" r="2.2" fill="currentColor"/>
+          </svg>
+        </span>
+        <span class="brand-name">CDT Panel</span>
+      </span>
+      <span id="mobile-tab-title" class="meta-pill">轮换组</span>
+    </header>
+
+    <div id="sidebar-backdrop" class="sidebar-backdrop"></div>
+
+    <aside id="app-sidebar" class="sidebar" aria-label="侧边栏">
+      <div class="sidebar-brand">
+        <div class="sidebar-brand-left">
           <span class="brand">
             <span class="app-icon app-icon-sm" aria-hidden="true">
               <svg viewBox="0 0 36 36" fill="none">
@@ -101,30 +124,74 @@
           </span>
           <span id="nav-version" class="version-pill mono">v1.0.0</span>
         </div>
+        <button id="btn-mobile-close" type="button" class="icon-pill icon-pill-sm mobile-only" aria-label="关闭导航菜单">&times;</button>
+      </div>
 
-        <nav class="nav-pill-track" id="nav-tabs" aria-label="主导航">
-          <button class="nav-item active" data-tab="groups" aria-current="page">轮换组</button>
-          <button class="nav-item" data-tab="logs">日志</button>
-          <button class="nav-item" data-tab="settings">设置</button>
+      <div class="sidebar-scroll">
+        <nav class="sidebar-nav" id="nav-tabs" aria-label="主导航">
+          <button class="nav-item active" data-tab="groups" aria-current="page">
+            <svg viewBox="0 0 20 20" fill="none" aria-hidden="true">
+              <path d="M10 3.5 3.5 7 10 10.5 16.5 7 10 3.5Z" stroke="currentColor" stroke-width="1.65" stroke-linejoin="round"/>
+              <path d="M3.5 10.5 10 14l6.5-3.5M3.5 14 10 17.5l6.5-3.5" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round"/>
+            </svg>
+            <span>轮换组</span>
+            <span id="sidebar-group-count" class="sidebar-badge mono">0</span>
+          </button>
+          <button class="nav-item" data-tab="logs">
+            <svg viewBox="0 0 20 20" fill="none" aria-hidden="true">
+              <rect x="4" y="3.5" width="12" height="13" rx="2.2" stroke="currentColor" stroke-width="1.6"/>
+              <path d="M7.2 7.5h5.6M7.2 10.5h5.6M7.2 13.5h3.4" stroke="currentColor" stroke-width="1.55" stroke-linecap="round"/>
+            </svg>
+            <span>日志</span>
+          </button>
+          <button class="nav-item" data-tab="settings">
+            <svg viewBox="0 0 20 20" fill="none" aria-hidden="true">
+              <circle cx="10" cy="10" r="2.6" stroke="currentColor" stroke-width="1.6"/>
+              <path d="M10 3.2v1.6M10 15.2v1.6M3.2 10h1.6M15.2 10h1.6M5.2 5.2l1.1 1.1M13.7 13.7l1.1 1.1M14.8 5.2l-1.1 1.1M6.3 13.7l-1.1 1.1" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/>
+            </svg>
+            <span>设置</span>
+          </button>
         </nav>
 
-        <div class="topbar-right">
-          <button id="btn-theme" class="icon-pill" title="切换深浅色" aria-label="切换主题"></button>
-          <button id="btn-logout" class="btn btn-soft btn-pill btn-sm">
-            <svg viewBox="0 0 20 20" fill="none" class="btn-svg" aria-hidden="true">
+        <div class="sidebar-section">
+          <div class="sidebar-section-head">
+            <span>轮换组列表</span>
+            <span id="sidebar-endpoints-count" class="sidebar-section-count mono">0</span>
+          </div>
+          <div id="sidebar-endpoints-list" class="sidebar-endpoints-list"></div>
+        </div>
+      </div>
+
+      <footer class="sidebar-footer">
+        <div class="sidebar-user">
+          <span class="sidebar-user-avatar" aria-hidden="true">
+            <svg viewBox="0 0 20 20" fill="none">
+              <circle cx="10" cy="6.8" r="3" stroke="currentColor" stroke-width="1.6"/>
+              <path d="M4.5 16c.9-2.5 2.9-3.9 5.5-3.9s4.6 1.4 5.5 3.9" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/>
+            </svg>
+          </span>
+          <span id="sidebar-username" class="sidebar-username">admin</span>
+        </div>
+        <div class="sidebar-footer-actions">
+          <button id="btn-theme" type="button" class="icon-pill icon-pill-sm" title="切换深浅色" aria-label="切换主题"></button>
+          <button id="btn-logout" type="button" class="icon-pill icon-pill-sm sidebar-logout-btn" title="退出登录" aria-label="退出登录">
+            <svg viewBox="0 0 20 20" fill="none" aria-hidden="true">
               <path d="M8 4.5H5.5a2 2 0 0 0-2 2v7a2 2 0 0 0 2 2H8M12.8 6.8 16 10l-3.2 3.2M16 10H8" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round"/>
             </svg>
-            <span>退出</span>
           </button>
         </div>
-      </header>
-    </div>
+      </footer>
+    </aside>
 
-    <main class="main">
+    <div class="app-content">
+      <main class="main">
       <!-- TAB: GROUPS -->
       <section id="tab-groups" class="tab-panel" aria-label="轮换组">
         <div class="page-head">
-          <h1 class="page-title">轮换组</h1>
+          <div class="page-head-text">
+            <h1 class="page-title">轮换组</h1>
+            <p class="page-subtitle">多账号流量监控与定时切换</p>
+          </div>
           <div class="actions">
             <button id="btn-refresh" class="icon-pill" title="刷新" aria-label="刷新">
               <svg viewBox="0 0 20 20" fill="none" aria-hidden="true">
@@ -141,17 +208,15 @@
           </div>
         </div>
 
-        <!-- iOS Widget Bento Row -->
+        <!-- Metric Row -->
         <div class="bento-grid" aria-label="概览指标">
           <div class="bento-card">
             <div class="bento-top">
-              <span class="squircle-badge badge-blue" aria-hidden="true">
-                <svg viewBox="0 0 20 20" fill="none">
-                  <path d="M10 3.5 3.5 7 10 10.5 16.5 7 10 3.5Z" stroke="currentColor" stroke-width="1.65" stroke-linejoin="round"/>
-                  <path d="M3.5 10.5 10 14l6.5-3.5M3.5 14 10 17.5l6.5-3.5" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round"/>
-                </svg>
-              </span>
               <span class="bento-label">轮换组</span>
+              <svg class="bento-ico" viewBox="0 0 20 20" fill="none" aria-hidden="true">
+                <path d="M10 3.5 3.5 7 10 10.5 16.5 7 10 3.5Z" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round"/>
+                <path d="M3.5 10.5 10 14l6.5-3.5M3.5 14 10 17.5l6.5-3.5" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/>
+              </svg>
             </div>
             <div class="bento-bottom">
               <strong class="bento-val" id="kpi-groups">0</strong>
@@ -160,12 +225,10 @@
 
           <div class="bento-card">
             <div class="bento-top">
-              <span class="squircle-badge badge-green" aria-hidden="true">
-                <svg viewBox="0 0 20 20" fill="none">
-                  <path d="M11 2.8 4.8 11h4.7L9 17.2 15.2 9h-4.7l.5-6.2Z" stroke="currentColor" stroke-width="1.65" stroke-linejoin="round"/>
-                </svg>
-              </span>
               <span class="bento-label">运行中</span>
+              <svg class="bento-ico" viewBox="0 0 20 20" fill="none" aria-hidden="true">
+                <path d="M11 2.8 4.8 11h4.7L9 17.2 15.2 9h-4.7l.5-6.2Z" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round"/>
+              </svg>
             </div>
             <div class="bento-bottom">
               <div class="bento-val-pair">
@@ -177,38 +240,26 @@
 
           <div class="bento-card">
             <div class="bento-top">
-              <span class="squircle-badge badge-blue" aria-hidden="true">
-                <svg viewBox="0 0 20 20" fill="none">
-                  <path d="M4.2 14.5a6.8 6.8 0 1 1 11.6 0" stroke="currentColor" stroke-width="1.65" stroke-linecap="round"/>
-                  <path d="M10 11.5 13.4 7.6" stroke="currentColor" stroke-width="1.75" stroke-linecap="round"/>
-                  <circle cx="10" cy="12" r="1.4" fill="currentColor"/>
-                </svg>
-              </span>
               <span class="bento-label">当月流量</span>
+              <span class="bento-pct mono" id="kpi-traffic-pct">0%</span>
             </div>
-            <div class="bento-bottom bento-bottom-ring">
+            <div class="bento-bottom bento-bottom-col">
               <strong class="bento-val bento-val-md" id="kpi-traffic">0.00 GiB</strong>
-              <div class="activity-ring" aria-hidden="true">
-                <svg viewBox="0 0 44 44">
-                  <circle class="ring-track" cx="22" cy="22" r="17" />
-                  <circle class="ring-fill" id="kpi-traffic-ring" cx="22" cy="22" r="17" stroke-dasharray="106.81" stroke-dashoffset="106.81" />
-                </svg>
-                <span class="ring-text mono" id="kpi-traffic-pct">0%</span>
+              <div class="mini-meter">
+                <div class="mini-meter-fill" id="kpi-traffic-bar" style="width:0%"></div>
               </div>
             </div>
           </div>
 
-          <div class="bento-card">
+          <div id="bento-logs-card" class="bento-card bento-card-link" role="button" tabindex="0" title="查看日志">
             <div class="bento-top">
-              <span class="squircle-badge badge-slate" aria-hidden="true">
-                <svg viewBox="0 0 20 20" fill="none">
-                  <rect x="3.5" y="4.5" width="13" height="4.5" rx="1.8" stroke="currentColor" stroke-width="1.6"/>
-                  <rect x="3.5" y="11" width="13" height="4.5" rx="1.8" stroke="currentColor" stroke-width="1.6"/>
-                  <circle cx="6.5" cy="6.75" r="0.8" fill="currentColor"/>
-                  <circle cx="6.5" cy="13.25" r="0.8" fill="currentColor"/>
-                </svg>
-              </span>
               <span class="bento-label">日志</span>
+              <svg class="bento-ico" viewBox="0 0 20 20" fill="none" aria-hidden="true">
+                <rect x="3.5" y="4.5" width="13" height="4.5" rx="1.6" stroke="currentColor" stroke-width="1.5"/>
+                <rect x="3.5" y="11" width="13" height="4.5" rx="1.6" stroke="currentColor" stroke-width="1.5"/>
+                <circle cx="6.5" cy="6.75" r="0.75" fill="currentColor"/>
+                <circle cx="6.5" cy="13.25" r="0.75" fill="currentColor"/>
+              </svg>
             </div>
             <div class="bento-bottom bento-bottom-col">
               <div class="bento-log-head">
@@ -228,7 +279,10 @@
       <!-- TAB: LOGS -->
       <section id="tab-logs" class="tab-panel hidden" aria-label="日志">
         <div class="page-head">
-          <h1 class="page-title">日志</h1>
+          <div class="page-head-text">
+            <h1 class="page-title">日志</h1>
+            <p class="page-subtitle">轮换事件与实时运行输出</p>
+          </div>
           <span id="log-disk-badge" class="meta-pill mono"></span>
         </div>
 
@@ -282,7 +336,10 @@
       <!-- TAB: SETTINGS -->
       <section id="tab-settings" class="tab-panel hidden" aria-label="设置">
         <div class="page-head">
-          <h1 class="page-title">设置</h1>
+          <div class="page-head-text">
+            <h1 class="page-title">设置</h1>
+            <p class="page-subtitle">通知渠道、消息模板与安全配置</p>
+          </div>
         </div>
 
         <div class="settings-stack">
@@ -290,23 +347,24 @@
           <section class="ios-card settings-card">
             <div class="settings-head">
               <div class="settings-title-wrap">
-                <span class="squircle-icon icon-solid-blue" aria-hidden="true">
-                  <svg viewBox="0 0 20 20" fill="none">
-                    <path d="M16.8 4.2 3.4 9.5l4.9 1.8 1.9 4.9 2.6-3.3 3.4 2.5 0.6-11.2Z" stroke="currentColor" stroke-width="1.55" stroke-linejoin="round"/>
-                  </svg>
-                </span>
+                <svg class="settings-icon" viewBox="0 0 20 20" fill="none" aria-hidden="true">
+                  <path d="M16.8 4.2 3.4 9.5l4.9 1.8 1.9 4.9 2.6-3.3 3.4 2.5 0.6-11.2Z" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round"/>
+                </svg>
                 <h2>Telegram</h2>
               </div>
               <button id="btn-test-global-tg" type="button" class="btn btn-tint-blue btn-pill btn-sm">发送测试</button>
             </div>
-            <form id="tg-settings-form" class="form-grid form-grid-tg">
+            <form id="tg-settings-form" class="form-grid form-grid-tg" autocomplete="off">
               <div class="field">
                 <label for="set-tg-token">Bot Token <span id="set-tg-token-hint" class="mono muted"></span><button type="button" id="btn-clear-global-tg-token" class="inline-clear-btn hidden">清空</button></label>
-                <input id="set-tg-token" type="password" autocomplete="off" />
+                <div class="input-copy-wrap">
+                  <input id="set-tg-token" type="text" class="mono" autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false" data-lpignore="true" data-1p-ignore="true" data-bwignore="true" data-form-type="other" />
+                  <button type="button" class="input-trailing-btn input-copy-btn" data-copy-target="set-tg-token" title="复制 Token" aria-label="复制 Token"></button>
+                </div>
               </div>
               <div class="field">
                 <label for="set-tg-chat-id">Chat ID</label>
-                <input id="set-tg-chat-id" type="text" />
+                <input id="set-tg-chat-id" type="text" autocomplete="off" data-lpignore="true" data-1p-ignore="true" data-bwignore="true" />
               </div>
               <div class="field field-end">
                 <button type="submit" class="btn btn-primary btn-pill btn-sm">保存</button>
@@ -318,12 +376,10 @@
           <section class="ios-card settings-card">
             <div class="settings-head">
               <div class="settings-title-wrap">
-                <span class="squircle-icon icon-solid-indigo" aria-hidden="true">
-                  <svg viewBox="0 0 20 20" fill="none">
-                    <rect x="4" y="3.5" width="12" height="13" rx="2.5" stroke="currentColor" stroke-width="1.6"/>
-                    <path d="M7.2 7.5h5.6M7.2 10.5h5.6M7.2 13.5h3.4" stroke="currentColor" stroke-width="1.55" stroke-linecap="round"/>
-                  </svg>
-                </span>
+                <svg class="settings-icon" viewBox="0 0 20 20" fill="none" aria-hidden="true">
+                  <rect x="4" y="3.5" width="12" height="13" rx="2.2" stroke="currentColor" stroke-width="1.5"/>
+                  <path d="M7.2 7.5h5.6M7.2 10.5h5.6M7.2 13.5h3.4" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/>
+                </svg>
                 <h2>消息模板</h2>
               </div>
               <div class="actions">
@@ -331,7 +387,7 @@
                 <select id="tpl-select" class="select-pill" aria-label="选择消息模板"></select>
               </div>
             </div>
-            <form id="tpl-form" class="tpl-studio">
+            <form id="tpl-form" class="tpl-studio" autocomplete="off">
               <div class="tpl-editor-col stack-sm">
                 <textarea id="tpl-content" rows="7" class="mono" aria-label="模板内容"></textarea>
                 <div id="tpl-vars" class="tpl-vars"></div>
@@ -357,27 +413,25 @@
           <section class="ios-card settings-card">
             <div class="settings-head">
               <div class="settings-title-wrap">
-                <span class="squircle-icon icon-solid-green" aria-hidden="true">
-                  <svg viewBox="0 0 20 20" fill="none">
-                    <path d="M10 3.2 4.5 5.6v4.6c0 3.4 2.4 6 5.5 6.8 3.1-.8 5.5-3.4 5.5-6.8V5.6L10 3.2Z" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round"/>
-                    <path d="m7.8 10.2 1.5 1.5 3.1-3.2" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round"/>
-                  </svg>
-                </span>
+                <svg class="settings-icon" viewBox="0 0 20 20" fill="none" aria-hidden="true">
+                  <path d="M10 3.2 4.5 5.6v4.6c0 3.4 2.4 6 5.5 6.8 3.1-.8 5.5-3.4 5.5-6.8V5.6L10 3.2Z" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round"/>
+                  <path d="m7.8 10.2 1.5 1.5 3.1-3.2" stroke="currentColor" stroke-width="1.55" stroke-linecap="round" stroke-linejoin="round"/>
+                </svg>
                 <h2>管理员密码</h2>
               </div>
             </div>
             <form id="password-form" class="form-grid form-grid-pwd">
               <div class="field">
                 <label for="pwd-current">当前密码</label>
-                <input id="pwd-current" type="password" required />
+                <input id="pwd-current" type="password" required autocomplete="current-password" />
               </div>
               <div class="field">
                 <label for="pwd-new-user">用户名</label>
-                <input id="pwd-new-user" type="text" />
+                <input id="pwd-new-user" type="text" autocomplete="username" />
               </div>
               <div class="field">
                 <label for="pwd-new-pass">新密码</label>
-                <input id="pwd-new-pass" type="password" required minlength="6" />
+                <input id="pwd-new-pass" type="password" required minlength="6" autocomplete="new-password" />
               </div>
               <div class="field field-end">
                 <button type="submit" class="btn btn-tint-blue btn-pill btn-sm">更新</button>
@@ -389,17 +443,15 @@
           <section class="ios-card settings-card update-card">
             <div class="update-row">
               <div class="settings-title-wrap">
-                <span class="squircle-icon icon-solid-slate" aria-hidden="true">
-                  <svg viewBox="0 0 20 20" fill="none">
-                    <rect x="3.5" y="4.5" width="13" height="4.5" rx="1.8" stroke="currentColor" stroke-width="1.6"/>
-                    <rect x="3.5" y="11" width="13" height="4.5" rx="1.8" stroke="currentColor" stroke-width="1.6"/>
-                    <circle cx="6.5" cy="6.75" r="0.8" fill="currentColor"/>
-                    <circle cx="6.5" cy="13.25" r="0.8" fill="currentColor"/>
-                  </svg>
-                </span>
+                <svg class="settings-icon" viewBox="0 0 20 20" fill="none" aria-hidden="true">
+                  <rect x="3.5" y="4.5" width="13" height="4.5" rx="1.6" stroke="currentColor" stroke-width="1.5"/>
+                  <rect x="3.5" y="11" width="13" height="4.5" rx="1.6" stroke="currentColor" stroke-width="1.5"/>
+                  <circle cx="6.5" cy="6.75" r="0.75" fill="currentColor"/>
+                  <circle cx="6.5" cy="13.25" r="0.75" fill="currentColor"/>
+                </svg>
                 <h2>事件保留条数</h2>
               </div>
-              <form id="retention-settings-form" class="retention-form">
+              <form id="retention-settings-form" class="retention-form" autocomplete="off">
                 <input id="set-event-retention" class="retention-input mono" type="number" min="100" max="20000" value="2000" aria-label="事件保留条数" />
                 <span class="retention-unit">条</span>
                 <button type="submit" class="btn btn-tint-blue btn-pill btn-sm">保存</button>
@@ -411,11 +463,9 @@
           <section class="ios-card settings-card update-card">
             <div class="update-row">
               <div class="settings-title-wrap">
-                <span class="squircle-icon icon-solid-slate" aria-hidden="true">
-                  <svg viewBox="0 0 20 20" fill="none">
-                    <path d="M10 4v8.5m0 0-3-3m3 3 3-3M4.5 15.5h11" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/>
-                  </svg>
-                </span>
+                <svg class="settings-icon" viewBox="0 0 20 20" fill="none" aria-hidden="true">
+                  <path d="M10 4v8.5m0 0-3-3m3 3 3-3M4.5 15.5h11" stroke="currentColor" stroke-width="1.55" stroke-linecap="round" stroke-linejoin="round"/>
+                </svg>
                 <div class="update-row-left">
                   <h2>更新</h2>
                   <span id="upd-current" class="version-pill mono">v1.0.0</span>
@@ -430,7 +480,8 @@
           </section>
         </div>
       </section>
-    </main>
+      </main>
+    </div>
   </div>
 
   <!-- Modal: Group (iOS Sheet) -->
@@ -441,12 +492,12 @@
         <h3 id="modal-group-title">新建轮换组</h3>
         <button class="icon-pill icon-pill-sm" data-close="modal-group" aria-label="关闭">&times;</button>
       </div>
-      <form id="group-form" class="modal-body stack-md">
+      <form id="group-form" class="modal-body stack-md" autocomplete="off">
         <input type="hidden" id="grp-id" />
         <div class="form-grid">
           <div class="field">
             <label for="grp-name">名称</label>
-            <input id="grp-name" type="text" required />
+            <input id="grp-name" type="text" required autocomplete="off" data-lpignore="true" data-1p-ignore="true" data-bwignore="true" />
           </div>
           <div class="field">
             <label for="grp-threshold">流量阈值 (GiB)</label>
@@ -490,19 +541,22 @@
             <div class="form-grid">
               <div class="field">
                 <label for="grp-cf-name">域名</label>
-                <input id="grp-cf-name" type="text" placeholder="ecs.example.com" />
+                <input id="grp-cf-name" type="text" placeholder="ecs.example.com" autocomplete="off" data-lpignore="true" data-1p-ignore="true" data-bwignore="true" />
               </div>
               <div class="field">
                 <label for="grp-cf-token">API Token <span id="grp-cf-token-hint" class="mono muted"></span><button type="button" id="btn-clear-cf-token" class="inline-clear-btn hidden">清空</button></label>
-                <input id="grp-cf-token" type="password" autocomplete="off" />
+                <div class="input-copy-wrap">
+                  <input id="grp-cf-token" type="text" class="mono" autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false" data-lpignore="true" data-1p-ignore="true" data-bwignore="true" data-form-type="other" />
+                  <button type="button" class="input-trailing-btn input-copy-btn" data-copy-target="grp-cf-token" title="复制 Token" aria-label="复制 Token"></button>
+                </div>
               </div>
               <div class="field">
                 <label for="grp-cf-zone">Zone ID</label>
-                <input id="grp-cf-zone" type="text" />
+                <input id="grp-cf-zone" type="text" autocomplete="off" data-lpignore="true" data-1p-ignore="true" data-bwignore="true" />
               </div>
               <div class="field">
                 <label for="grp-cf-record">Record ID</label>
-                <input id="grp-cf-record" type="text" />
+                <input id="grp-cf-record" type="text" autocomplete="off" data-lpignore="true" data-1p-ignore="true" data-bwignore="true" />
               </div>
             </div>
           </div>
@@ -522,22 +576,28 @@
             <div class="field">
               <label for="grp-dns-grace">DNS 缓冲 (秒)</label>
               <input id="grp-dns-grace" type="number" min="0" max="3600" value="180" />
+              <span class="field-hint">切换后旧实例保留时间，0 为不等待</span>
             </div>
             <div class="field">
               <label for="grp-verify-timeout">确认超时 (秒)</label>
               <input id="grp-verify-timeout" type="number" min="30" max="3600" value="600" />
+              <span class="field-hint">等待开机/停机或端口就绪的最长时间</span>
             </div>
             <div class="field field-span-2">
               <label for="grp-hc-port">TCP 检测端口</label>
               <input id="grp-hc-port" type="number" min="0" max="65535" value="0" />
+              <span class="field-hint">0 为禁用；填写端口后需 TCP 连通才切换</span>
             </div>
             <div class="field">
               <label for="grp-tg-token">独立 TG Token <span id="grp-tg-token-hint" class="mono muted"></span><button type="button" id="btn-clear-tg-token" class="inline-clear-btn hidden">清空</button></label>
-              <input id="grp-tg-token" type="password" autocomplete="off" />
+              <div class="input-copy-wrap">
+                <input id="grp-tg-token" type="text" class="mono" autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false" data-lpignore="true" data-1p-ignore="true" data-bwignore="true" data-form-type="other" />
+                <button type="button" class="input-trailing-btn input-copy-btn" data-copy-target="grp-tg-token" title="复制 Token" aria-label="复制 Token"></button>
+              </div>
             </div>
             <div class="field">
               <label for="grp-tg-chat">独立 TG Chat ID</label>
-              <input id="grp-tg-chat" type="text" />
+              <input id="grp-tg-chat" type="text" autocomplete="off" data-lpignore="true" data-1p-ignore="true" data-bwignore="true" />
             </div>
           </div>
         </details>
@@ -558,14 +618,14 @@
         <h3 id="modal-account-title">添加账号</h3>
         <button class="icon-pill icon-pill-sm" data-close="modal-account" aria-label="关闭">&times;</button>
       </div>
-      <form id="account-form" class="modal-body stack-md">
+      <form id="account-form" class="modal-body stack-md" autocomplete="off">
         <input type="hidden" id="acc-id" />
         <input type="hidden" id="acc-group-id" />
 
         <div class="form-grid">
           <div class="field">
             <label for="acc-label">名称</label>
-            <input id="acc-label" type="text" required />
+            <input id="acc-label" type="text" required autocomplete="off" data-lpignore="true" data-1p-ignore="true" data-bwignore="true" />
           </div>
           <div class="field">
             <label for="acc-priority">优先级</label>
@@ -587,27 +647,49 @@
         <div class="form-grid">
           <div class="field">
             <label for="acc-ak">AccessKey ID</label>
-            <input id="acc-ak" type="text" required />
+            <input id="acc-ak" type="text" required class="mono" autocomplete="off" data-lpignore="true" data-1p-ignore="true" data-bwignore="true" />
           </div>
           <div class="field">
             <label for="acc-sk">AccessKey Secret <span id="acc-sk-hint" class="mono muted"></span></label>
-            <input id="acc-sk" type="password" autocomplete="off" />
+            <div class="input-copy-wrap">
+              <input id="acc-sk" type="text" class="mono" autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false" data-lpignore="true" data-1p-ignore="true" data-bwignore="true" data-form-type="other" />
+              <button type="button" class="input-trailing-btn input-copy-btn" data-copy-target="acc-sk" title="复制 Secret" aria-label="复制 Secret"></button>
+            </div>
           </div>
           <div class="field">
             <label for="acc-region">地域</label>
-            <input id="acc-region" type="text" required list="region-suggestions" value="cn-hongkong" />
-            <datalist id="region-suggestions">
-              <option value="cn-hongkong">cn-hongkong</option>
-              <option value="ap-southeast-1">ap-southeast-1</option>
-              <option value="ap-northeast-1">ap-northeast-1</option>
-              <option value="ap-northeast-2">ap-northeast-2</option>
-              <option value="us-west-1">us-west-1</option>
-              <option value="us-east-1">us-east-1</option>
-            </datalist>
+            <div class="combobox" id="acc-region-combo">
+              <input
+                id="acc-region"
+                type="text"
+                required
+                class="mono"
+                value="cn-hongkong"
+                placeholder="选择或输入地域 ID，如 cn-hongkong"
+                autocomplete="off"
+                autocorrect="off"
+                autocapitalize="off"
+                spellcheck="false"
+                data-lpignore="true"
+                data-1p-ignore="true"
+                data-bwignore="true"
+                role="combobox"
+                aria-expanded="false"
+                aria-controls="acc-region-menu"
+                aria-autocomplete="list"
+              />
+              <button
+                type="button"
+                class="combobox-toggle"
+                id="acc-region-toggle"
+                tabindex="-1"
+                aria-label="展开地域列表"
+              ></button>
+            </div>
           </div>
           <div class="field">
             <label for="acc-instance">ECS 实例 ID</label>
-            <input id="acc-instance" type="text" required />
+            <input id="acc-instance" type="text" required class="mono" autocomplete="off" data-lpignore="true" data-1p-ignore="true" data-bwignore="true" />
           </div>
         </div>
 
@@ -635,7 +717,7 @@
         <h3 id="modal-import-title">导入 .env</h3>
         <button class="icon-pill icon-pill-sm" data-close="modal-import" aria-label="关闭">&times;</button>
       </div>
-      <form id="import-form" class="modal-body stack-md">
+      <form id="import-form" class="modal-body stack-md" autocomplete="off">
         <div class="field">
           <label for="imp-group-name">轮换组名称</label>
           <input id="imp-group-name" type="text" required value="香港 CDT" />
@@ -651,6 +733,26 @@
       </form>
     </div>
   </div>
+
+  <!-- Modal: Confirm Dialog -->
+  <div id="modal-confirm" class="modal hidden" role="alertdialog" aria-modal="true" aria-labelledby="confirm-title" aria-describedby="confirm-message">
+    <div class="modal-backdrop" data-confirm-cancel></div>
+    <div class="modal-sheet modal-sm">
+      <div class="modal-head">
+        <h3 id="confirm-title">确认操作</h3>
+        <button type="button" class="icon-pill icon-pill-sm" data-confirm-cancel aria-label="关闭">&times;</button>
+      </div>
+      <div class="modal-body">
+        <p id="confirm-message" class="confirm-message"></p>
+      </div>
+      <div class="modal-foot modal-foot-static">
+        <button type="button" id="btn-confirm-cancel" class="btn btn-soft btn-sm" data-confirm-cancel>取消</button>
+        <button type="button" id="btn-confirm-ok" class="btn btn-primary btn-sm">确认</button>
+      </div>
+    </div>
+  </div>
+
+  <div id="acc-region-menu" class="combobox-menu hidden" role="listbox" aria-label="地域列表"></div>
 
   <script src="/static/app.js?v=5"></script>
 </body>

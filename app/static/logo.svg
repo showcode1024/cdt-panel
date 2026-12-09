@@ -1,16 +1,11 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" fill="none">
   <defs>
-    <linearGradient id="iosBlue" x1="8" y1="4" x2="56" y2="60" gradientUnits="userSpaceOnUse">
-      <stop offset="0%" stop-color="#2E9BFF"/>
-      <stop offset="52%" stop-color="#007AFF"/>
-      <stop offset="100%" stop-color="#0055D4"/>
-    </linearGradient>
     <linearGradient id="topSheen" x1="32" y1="2" x2="32" y2="32" gradientUnits="userSpaceOnUse">
-      <stop offset="0%" stop-color="#FFFFFF" stop-opacity="0.32"/>
+      <stop offset="0%" stop-color="#FFFFFF" stop-opacity="0.18"/>
       <stop offset="100%" stop-color="#FFFFFF" stop-opacity="0"/>
     </linearGradient>
   </defs>
-  <rect x="2" y="2" width="60" height="60" rx="16" fill="url(#iosBlue)"/>
+  <rect x="2" y="2" width="60" height="60" rx="16" fill="#1D1D1F"/>
   <rect x="2.75" y="2.75" width="58.5" height="58.5" rx="15.25" stroke="url(#topSheen)" stroke-width="1.5"/>
   <!-- Upper handover arc -->
   <path d="M18.8 28.4A14 14 0 0 1 43.4 22.8" stroke="#FFFFFF" stroke-width="4.2" stroke-linecap="round"/>
