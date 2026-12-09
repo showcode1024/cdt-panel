@@ -275,8 +275,13 @@
     loadSettings();
     if (!state.pollTimer) {
       state.pollTimer = setInterval(() => {
-        if (state.activeTab === "groups") loadOverview(true);
-        else if (state.activeTab === "logs") loadLogsView(true);
+        if (state.activeTab === "groups") {
+          if (!document.querySelector("#groups-container details.menu[open], .modal:not(.hidden)")) {
+            loadOverview(true);
+          }
+        } else if (state.activeTab === "logs") {
+          loadLogsView(true);
+        }
       }, 15000);
     }
   }
@@ -529,11 +534,11 @@
             </div>
             <div class="actions">
               <button class="btn btn-soft btn-pill btn-sm" data-act="run-group" data-gid="${g.id}">巡检</button>
+              <button class="btn btn-soft btn-pill btn-sm" data-act="edit-group" data-gid="${g.id}">编辑</button>
               <button class="btn btn-tint-blue btn-pill btn-sm" data-act="add-acc" data-gid="${g.id}">+ 账号</button>
               <details class="menu">
                 <summary class="icon-pill" aria-label="轮换组操作">${ICONS.dots}</summary>
                 <div class="menu-list">
-                  <button class="menu-item" data-act="edit-group" data-gid="${g.id}">编辑轮换组</button>
                   <button class="menu-item" data-act="auto-split" data-gid="${g.id}">均分 24 小时</button>
                   ${g.cloudflare_enabled ? `<button class="menu-item" data-act="test-cf" data-gid="${g.id}">测试 Cloudflare</button>` : ""}
                   <button class="menu-item" data-act="test-tg" data-gid="${g.id}">测试 Telegram</button>
@@ -625,7 +630,12 @@
   });
 
   // ---------- Modals ----------
-  function openModal(id) { $(id).classList.remove("hidden"); }
+  function openModal(id) {
+    const modal = $(id);
+    modal.classList.remove("hidden");
+    const body = modal.querySelector(".modal-body");
+    if (body) body.scrollTop = 0;
+  }
   function closeModal(id) { $(id).classList.add("hidden"); }
 
   function syncRRFields() {
@@ -634,7 +644,7 @@
   $("grp-schedule-mode").addEventListener("change", syncRRFields);
 
   function openGroupModal(group) {
-    $("modal-group-title").textContent = group ? group.name : "新建轮换组";
+    $("modal-group-title").textContent = group ? `编辑轮换组 · ${group.name}` : "新建轮换组";
     $("grp-id").value = group ? group.id : "";
     $("grp-name").value = group ? group.name : "";
     $("grp-timezone").value = group ? group.timezone : "Asia/Shanghai";
@@ -650,6 +660,7 @@
 
     $("grp-cf-enabled").checked = group ? group.cloudflare_enabled : false;
     $("grp-cf-disclosure").open = !!(group && group.cloudflare_enabled);
+    if ($("grp-adv-disclosure")) $("grp-adv-disclosure").open = false;
     setTokenFieldState(
       "grp-cf-token",
       "grp-cf-token-hint",
