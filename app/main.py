@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import logging
 import re
 import sqlite3
@@ -184,6 +185,18 @@ def _validate_account_payload(payload: AccountPayload) -> None:
             validate_schedule_rule(rule.model_dump())
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc))
+
+
+def _static_asset_version(static_dir: Path) -> str:
+    """Return version + short content hash so Cloudflare/browser caches bust on static edits."""
+    h = hashlib.sha256()
+    found = False
+    for name in ("app.js", "styles.css", "logo.svg"):
+        p = static_dir / name
+        if p.exists():
+            h.update(p.read_bytes())
+            found = True
+    return f"{__version__}-{h.hexdigest()[:8]}" if found else __version__
 
 
 # ---------- App Factory ----------
@@ -764,8 +777,9 @@ def create_app(
     def index():
         index_html = STATIC_DIR / "index.html"
         if index_html.exists():
+            asset_ver = _static_asset_version(STATIC_DIR)
             html_text = index_html.read_text(encoding="utf-8")
-            html_text = re.sub(r'\?v=[^"\']+', lambda _: f"?v={__version__}", html_text)
+            html_text = re.sub(r'\?v=[^"\']+', lambda _: f"?v={asset_ver}", html_text)
             return HTMLResponse(content=html_text, headers={"Cache-Control": "no-cache"})
         return JSONResponse({"app": APP_NAME, "version": __version__})
 

@@ -599,3 +599,15 @@ def test_template_preview_and_send_with_real_group_state(tmp_path: Path, monkeyp
         json={"content": "hello", "send": False, "group_id": 99999},
     )
     assert missing.status_code == 404
+
+    # index.html emits content-hashed ?v= query and static app.js serves tpl-group-select
+    import re
+    from app.version import __version__
+
+    index_resp = client.get("/")
+    assert index_resp.status_code == 200
+    assert "tpl-group-select" in index_resp.text
+    assert re.search(rf"/static/app\.js\?v={re.escape(__version__)}-[0-9a-f]{{8}}", index_resp.text)
+    js_resp = client.get("/static/app.js")
+    assert js_resp.status_code == 200
+    assert "tpl-group-select" in js_resp.text
