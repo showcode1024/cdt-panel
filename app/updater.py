@@ -43,7 +43,7 @@ def _is_newer_version(current: str, latest: str) -> bool:
     return lat_padded > cur_padded
 
 
-def _github_get_json(url: str) -> Dict[str, Any]:
+def _github_get_json(url: str) -> Any:
     req = urllib.request.Request(
         url,
         headers={
@@ -54,6 +54,28 @@ def _github_get_json(url: str) -> Dict[str, Any]:
     )
     with urllib.request.urlopen(req, timeout=20) as resp:
         return json.loads(resp.read().decode("utf-8"))
+
+
+def _latest_semver_tag(repo: str) -> Optional[Dict[str, Any]]:
+    try:
+        tags = _github_get_json(f"https://api.github.com/repos/{repo}/tags?per_page=20")
+    except Exception:
+        return None
+    if not isinstance(tags, list):
+        return None
+    best_obj: Optional[Dict[str, Any]] = None
+    best_ver: Tuple[int, ...] = ()
+    for item in tags:
+        if not isinstance(item, dict):
+            continue
+        name = str(item.get("name") or "").strip()
+        if not re.fullmatch(r"v?\d+(?:\.\d+)+", name):
+            continue
+        ver = _parse_semver(name)
+        if not best_obj or ver > best_ver:
+            best_obj = item
+            best_ver = ver
+    return best_obj
 
 
 class PanelUpdater:
@@ -150,27 +172,41 @@ class PanelUpdater:
                 tarball_url = f"https://api.github.com/repos/{repo}/tarball/main"
                 published_at = (commit_info.get("committer") or {}).get("date")
             else:
+                release_tag = ""
                 try:
                     data = _github_get_json(f"https://api.github.com/repos/{repo}/releases/latest")
-                    tag = str(data.get("tag_name") or "").strip()
-                    latest_version = tag
-                    has_update = _is_newer_version(__version__, tag)
-                    release_name = str(data.get("name") or tag)
+                    release_tag = str(data.get("tag_name") or "").strip()
+                    latest_version = release_tag
+                    has_update = _is_newer_version(__version__, release_tag)
+                    release_name = str(data.get("name") or release_tag)
                     release_notes = str(data.get("body") or "")
                     release_url = str(data.get("html_url") or release_url)
                     tarball_url = str(data.get("tarball_url") or "")
                     published_at = data.get("published_at")
                 except urllib.error.HTTPError as exc:
-                    if exc.code == 404:
-                        # No GitHub release published yet -> check latest commit gracefully
-                        data = _github_get_json(f"https://api.github.com/repos/{repo}/commits/main")
-                        remote_sha = str(data.get("sha", ""))[:7]
-                        latest_version = f"v{__version__} (main@{remote_sha})"
-                        has_update = False
-                        release_name = "暂无正式 Release"
-                        release_notes = "仓库尚未发布更高版本的 GitHub Release。"
-                    else:
+                    if exc.code != 404:
                         raise
+
+                best_tag_obj = _latest_semver_tag(repo)
+                best_tag = str(best_tag_obj.get("name") or "").strip() if best_tag_obj else ""
+                if best_tag and (not release_tag or _is_newer_version(release_tag, best_tag)):
+                    latest_version = best_tag
+                    has_update = _is_newer_version(__version__, best_tag)
+                    release_name = best_tag
+                    release_notes = f"检测到新版本标签 {best_tag}"
+                    release_url = f"https://github.com/{repo}/releases/tag/{best_tag}"
+                    tarball_url = str(
+                        (best_tag_obj or {}).get("tarball_url")
+                        or f"https://api.github.com/repos/{repo}/tarball/refs/tags/{best_tag}"
+                    )
+                elif not release_tag:
+                    # No GitHub release or semver tag published yet -> check latest commit gracefully
+                    data = _github_get_json(f"https://api.github.com/repos/{repo}/commits/main")
+                    remote_sha = str(data.get("sha", ""))[:7]
+                    latest_version = f"v{__version__} (main@{remote_sha})"
+                    has_update = False
+                    release_name = "暂无正式 Release"
+                    release_notes = "仓库尚未发布更高版本的 GitHub Release。"
         except Exception as exc:
             error_msg = str(exc)
             LOG.warning("检查 GitHub 更新失败 (%s): %s", repo, exc)
@@ -222,6 +258,19 @@ class PanelUpdater:
             repo = info["github_repo"]
             channel = info["update_channel"]
             target_tag = info.get("latest_version") or ""
+            if not info.get("has_update"):
+                cur_label = f"v{__version__}"
+                lat_label = target_tag or cur_label
+                msg = (
+                    f"当前已是最新版本（当前 {cur_label}，远端 {lat_label}），无需更新"
+                    if channel == "release"
+                    else f"当前已是最新提交（{lat_label}），无需更新"
+                )
+                LOG.info(msg)
+                with self._lock:
+                    self._state["last_update_message"] = msg
+                    self._state["has_update"] = False
+                return {"ok": True, "message": msg, "restarting": False, "up_to_date": True}
             req_before = self._read_requirements_hash()
 
             if install_mode == "git":
@@ -295,6 +344,8 @@ class PanelUpdater:
             timeout=60,
         )
         if channel == "release" and target_tag and not target_tag.startswith("main@") and "(" not in target_tag:
+            if not _is_newer_version(__version__, target_tag):
+                raise RuntimeError(f"拒绝降级或重复覆盖到 {target_tag}（当前版本 v{__version__}）")
             ref = target_tag
         else:
             ref = "origin/main"

@@ -1914,3 +1914,66 @@ def test_flag_font_black_logo_and_monochrome_combobox_selection():
     assert selected_block is not None
     assert "--accent" not in selected_block.group(1)
 
+
+@pytest.mark.parametrize("install_mode", ["git", "tarball"])
+def test_apply_update_refuses_downgrade_when_has_update_is_false(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, install_mode: str
+):
+    db = _make_db(tmp_path)
+    updater = PanelUpdater(tmp_path, db)
+    monkeypatch.setattr(updater, "detect_install_mode", lambda: install_mode)
+    monkeypatch.setattr(
+        updater,
+        "check_for_updates",
+        lambda: {
+            "github_repo": "showcode1024/cdt-panel",
+            "update_channel": "release",
+            "latest_version": "v1.0.0",
+            "has_update": False,
+            "last_error": None,
+        },
+    )
+
+    def fail_if_called(*_args, **_kwargs):
+        raise AssertionError("Update implementation must NOT downgrade or overwrite when has_update=False")
+
+    monkeypatch.setattr(updater, "_update_via_git", fail_if_called)
+    monkeypatch.setattr(updater, "_update_via_tarball", fail_if_called)
+
+    res = updater.apply_update(restart=True)
+    assert res["ok"] is True
+    assert res["restarting"] is False
+    assert res.get("up_to_date") is True
+    assert "无需更新" in res["message"]
+
+
+def test_check_for_updates_detects_newer_semver_tag_over_stale_release(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    db = _make_db(tmp_path)
+    updater = PanelUpdater(tmp_path, db)
+
+    def fake_get_json(url: str):
+        if url.endswith("/releases/latest"):
+            return {
+                "tag_name": "v1.0.0",
+                "name": "v1.0.0",
+                "body": "Initial release",
+                "html_url": "https://github.com/showcode1024/cdt-panel/releases/tag/v1.0.0",
+                "tarball_url": "https://api.github.com/repos/showcode1024/cdt-panel/tarball/v1.0.0",
+            }
+        if "/tags" in url:
+            return [
+                {"name": "v9.9.9", "tarball_url": "https://api.github.com/repos/showcode1024/cdt-panel/tarball/refs/tags/v9.9.9"},
+                {"name": "v1.0.0", "tarball_url": "https://api.github.com/repos/showcode1024/cdt-panel/tarball/refs/tags/v1.0.0"},
+            ]
+        raise AssertionError(f"Unexpected URL: {url}")
+
+    monkeypatch.setattr("app.updater._github_get_json", fake_get_json)
+
+    status = updater.check_for_updates()
+    assert status["last_error"] is None
+    assert status["latest_version"] == "v9.9.9"
+    assert status["has_update"] is True
+    assert status["tarball_url"].endswith("v9.9.9")
+
