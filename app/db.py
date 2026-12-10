@@ -626,6 +626,16 @@ class Database:
             )
         return self.get_group(group_id)
 
+    def set_group_enabled(self, group_id: int, enabled: bool) -> Optional[Dict[str, Any]]:
+        with self._connect() as conn:
+            cur = conn.execute(
+                "UPDATE rotation_groups SET enabled = ?, updated_at = ? WHERE id = ?",
+                (1 if enabled else 0, utc_now_iso(), group_id),
+            )
+            if cur.rowcount <= 0:
+                return None
+        return self.get_group(group_id)
+
     def save_group_runtime_state(self, group_id: int, state: Dict[str, Any]) -> None:
         with self._connect() as conn:
             conn.execute(

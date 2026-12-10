@@ -137,6 +137,7 @@ class AliyunAccountClient:
         self.region_id = region_id
         self.instance_id = instance_id
         self._client: Any = None
+        self.last_error: Optional[str] = None
 
     def _get_client(self) -> Any:
         if self._client is None:
@@ -166,11 +167,15 @@ class AliyunAccountClient:
             raw = client.do_action_with_exception(request)
             response = json.loads(raw.decode("utf-8"))
         except Exception as exc:
+            err_msg = f"{operation}: {exc}"
+            self.last_error = err_msg
             if quiet_error:
                 LOG.debug("[%s] %s failed: %s", self.label, operation, exc)
             else:
                 LOG.error("[%s] %s failed: %s", self.label, operation, exc)
-            raise AliyunApiError(f"{operation}: {exc}") from exc
+            raise AliyunApiError(err_msg) from exc
+
+        self.last_error = None
 
         # Only log minimal request id at DEBUG level — fixes the old multi-GB log bloat bug!
         LOG.debug(
@@ -338,10 +343,13 @@ class AliyunAccountClient:
         )
 
     def start_instance(self, current: InstanceState) -> bool:
+        self.last_error = None
         if current.running or current.status == "Starting":
             return True
         if current.status != "Stopped":
-            LOG.warning("[%s] 当前状态 %s，暂不发送启动请求", self.label, current.status)
+            msg = f"当前状态 {current.status}，暂不发送启动请求"
+            self.last_error = msg
+            LOG.warning("[%s] %s", self.label, msg)
             return False
 
         from aliyunsdkecs.request.v20140526 import StartInstancesRequest
@@ -357,9 +365,12 @@ class AliyunAccountClient:
             return False
 
     def stop_instance_saving(self, current: InstanceState) -> bool:
+        self.last_error = None
         if current.stopped_saving or current.status == "Stopping":
             return True
         if current.status == "Stopped":
+            msg = f"实例已停止但 StoppedMode={current.stopped_mode}（非 StopCharging），请检查控制台节省停机配置"
+            self.last_error = msg
             LOG.error(
                 "[%s] 实例已停止但 StoppedMode=%s（非 StopCharging），请检查控制台节省停机配置",
                 self.label,
@@ -367,7 +378,9 @@ class AliyunAccountClient:
             )
             return False
         if current.status != "Running":
-            LOG.warning("[%s] 当前状态 %s，暂不发送节省停机请求", self.label, current.status)
+            msg = f"当前状态 {current.status}，暂不发送节省停机请求"
+            self.last_error = msg
+            LOG.warning("[%s] %s", self.label, msg)
             return False
 
         from aliyunsdkecs.request.v20140526 import StopInstancesRequest

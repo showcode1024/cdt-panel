@@ -870,6 +870,100 @@ summary:focus-visible {
   flex-shrink: 0;
 }
 
+.group-power-seg {
+  display: inline-flex;
+  align-items: center;
+  height: 29px;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 9px;
+  overflow: hidden;
+}
+.group-power-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  height: 100%;
+  padding: 0 10px;
+  border: none;
+  background: transparent;
+  color: var(--text-2);
+  font-family: inherit;
+  font-size: 12.5px;
+  font-weight: 500;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background-color 0.14s var(--ease-ios), color 0.14s var(--ease-ios), opacity 0.14s;
+}
+.group-power-btn:hover:not(:disabled) {
+  background: var(--surface-fill);
+  color: var(--text);
+}
+.group-power-btn.is-active-on {
+  background: var(--green-tint);
+  color: var(--green-text);
+  font-weight: 600;
+}
+.group-power-btn.is-active-on:hover:not(:disabled) {
+  background: var(--green-tint);
+  color: var(--green-text);
+}
+.group-power-btn.is-active-off {
+  background: var(--red-tint);
+  color: var(--red-text);
+  font-weight: 600;
+}
+.group-power-btn.is-active-off:hover:not(:disabled) {
+  background: var(--red-tint);
+  color: var(--red-text);
+}
+.group-power-btn:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+.acc-power-seg {
+  display: inline-flex;
+  align-items: center;
+  height: 25px;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 7px;
+  overflow: hidden;
+  flex-shrink: 0;
+}
+.acc-power-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  height: 100%;
+  padding: 0 8px;
+  border: none;
+  background: transparent;
+  font-family: inherit;
+  font-size: 12px;
+  font-weight: 500;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background-color 0.14s var(--ease-ios), color 0.14s var(--ease-ios), opacity 0.14s;
+}
+.acc-power-btn.acc-power-on {
+  color: var(--green-text);
+}
+.acc-power-btn.acc-power-on:hover:not(:disabled) {
+  background: var(--green-tint);
+}
+.acc-power-btn.acc-power-off {
+  color: var(--red-text);
+}
+.acc-power-btn.acc-power-off:hover:not(:disabled) {
+  background: var(--red-tint);
+}
+.acc-power-btn:disabled {
+  opacity: 0.4;
+  cursor: not-allowed;
+}
+
 .group-head {
   padding: 14px 18px;
   display: flex;
@@ -929,9 +1023,9 @@ summary:focus-visible {
 .account-row {
   position: relative;
   display: grid;
-  grid-template-columns: minmax(190px, 1.4fr) minmax(160px, 1fr) minmax(195px, 1.3fr) auto;
+  grid-template-columns: minmax(150px, 1.3fr) minmax(135px, 0.95fr) minmax(165px, 1.2fr) auto;
   align-items: center;
-  gap: 14px;
+  gap: 12px;
   padding: 11px 18px;
   border-top: 1px solid var(--divider);
   transition: background-color 0.14s var(--ease-ios);
@@ -2217,13 +2311,21 @@ textarea::placeholder {
 }
 
 /* ---------- Responsive ---------- */
+@media (max-width: 1120px) {
+  .account-row {
+    grid-template-columns: minmax(0, 1.2fr) minmax(0, 1fr) minmax(0, 1.2fr);
+    gap: 10px 12px;
+  }
+  .row-actions {
+    grid-column: 1 / -1;
+    justify-content: flex-end;
+    padding-top: 2px;
+  }
+}
+
 @media (max-width: 1020px) {
   .bento-grid {
     grid-template-columns: repeat(2, minmax(0, 1fr));
-  }
-  .account-row {
-    grid-template-columns: minmax(180px, 1.3fr) minmax(145px, 1fr) minmax(175px, 1.2fr) auto;
-    gap: 12px;
   }
   .tpl-studio {
     grid-template-columns: 1fr;
@@ -2286,7 +2388,10 @@ textarea::placeholder {
     padding: 14px 16px;
   }
   .row-actions {
+    grid-column: auto;
     justify-content: flex-end;
+    flex-wrap: wrap;
+    padding-top: 0;
   }
   .acc-net {
     display: flex;

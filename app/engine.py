@@ -78,6 +78,9 @@ class GroupRunner:
         self._group_locks: Dict[int, threading.Lock] = {}
         self._locks_guard = threading.Lock()
         self._running_groups: Dict[int, str] = {}
+        self._cancel_guard = threading.Lock()
+        self._cancel_events: Dict[int, threading.Event] = {}
+        self._group_generations: Dict[int, int] = {}
         self._preview_bill_cache: Dict[Tuple[int, str], Tuple[float, Dict[int, MonthlyBill]]] = {}
         self._preview_cache_lock = threading.Lock()
 
@@ -94,6 +97,55 @@ class GroupRunner:
 
     def get_running_groups(self) -> Dict[int, str]:
         return dict(self._running_groups)
+
+    def _get_cancel_token(self, group_id: int) -> Tuple[int, threading.Event]:
+        with self._cancel_guard:
+            gen = self._group_generations.get(group_id, 0)
+            ev = self._cancel_events.get(group_id)
+            if ev is None:
+                ev = threading.Event()
+                self._cancel_events[group_id] = ev
+            return gen, ev
+
+    def cancel_group(self, group_id: int) -> None:
+        """Signal any running check on `group_id` to stop as soon as possible."""
+        with self._cancel_guard:
+            self._group_generations[group_id] = self._group_generations.get(group_id, 0) + 1
+            ev = self._cancel_events.get(group_id)
+            if ev is None:
+                ev = threading.Event()
+                self._cancel_events[group_id] = ev
+            ev.set()
+
+    def resume_group(self, group_id: int) -> None:
+        """Clear cancellation state so `group_id` can run future checks."""
+        with self._cancel_guard:
+            self._group_generations[group_id] = self._group_generations.get(group_id, 0) + 1
+            self._cancel_events[group_id] = threading.Event()
+
+    def _is_cancelled(self, group_id: int, run_gen: int, cancel_ev: threading.Event) -> bool:
+        if cancel_ev.is_set():
+            return True
+        with self._cancel_guard:
+            return self._group_generations.get(group_id, 0) != run_gen
+
+    def _sleep_interruptible(
+        self,
+        group_id: int,
+        seconds: float,
+        run_gen: int,
+        cancel_ev: threading.Event,
+    ) -> bool:
+        """Sleep up to `seconds`, returning True immediately if cancelled."""
+        if self._is_cancelled(group_id, run_gen, cancel_ev):
+            return True
+        if seconds <= 0:
+            return False
+        if self.sleep_fn is time.sleep:
+            cancel_ev.wait(timeout=seconds)
+            return self._is_cancelled(group_id, run_gen, cancel_ev)
+        self.sleep_fn(seconds)
+        return self._is_cancelled(group_id, run_gen, cancel_ev)
 
     def _resolve_telegram(self, group: Dict[str, Any]) -> Tuple[str, str]:
         token = (
@@ -159,11 +211,17 @@ class GroupRunner:
         expected: str,
         timeout_seconds: int,
         poll_seconds: int,
+        *,
+        cancel_check: Optional[Callable[[], bool]] = None,
+        sleep_fn: Optional[Callable[[float], None]] = None,
     ) -> Tuple[InstanceState, bool]:
         deadline = time.monotonic() + max(1, timeout_seconds)
         last_attempt = 0.0
         latest = InstanceState(error="尚未查询")
+        wait_sleep = sleep_fn or self.sleep_fn
         while True:
+            if cancel_check and cancel_check():
+                return latest, False
             latest = client.describe_instance()
             ready = (
                 self._active_ready(group, latest)
@@ -172,6 +230,9 @@ class GroupRunner:
             )
             if ready:
                 return latest, True
+
+            if cancel_check and cancel_check():
+                return latest, False
 
             now_m = time.monotonic()
             if now_m - last_attempt >= 60 or last_attempt == 0.0:
@@ -183,7 +244,9 @@ class GroupRunner:
 
             if now_m >= deadline:
                 return latest, False
-            self.sleep_fn(min(poll_seconds, max(0.0, deadline - time.monotonic())))
+            wait_sleep(min(poll_seconds, max(0.0, deadline - time.monotonic())))
+            if cancel_check and cancel_check():
+                return latest, False
 
     def _converge_all_detailed(
         self,
@@ -191,13 +254,20 @@ class GroupRunner:
         expected: Dict[int, str],
         timeout_seconds: int,
         poll_seconds: int,
+        *,
+        cancel_check: Optional[Callable[[], bool]] = None,
+        sleep_fn: Optional[Callable[[float], None]] = None,
     ) -> Tuple[Dict[int, InstanceState], bool, List[int]]:
         deadline = time.monotonic() + max(1, timeout_seconds)
         last_attempt: Dict[int, float] = {acc_id: 0.0 for acc_id in clients}
         final: Dict[int, InstanceState] = {}
+        non_saving_stopped: List[int] = []
         non_saving_logged: Set[int] = set()
+        wait_sleep = sleep_fn or self.sleep_fn
 
         while True:
+            if cancel_check and cancel_check():
+                return final, False, non_saving_stopped
             final = {acc_id: client.describe_instance() for acc_id, client in clients.items()}
             pending: List[int] = []
             non_saving_stopped: List[int] = []
@@ -224,6 +294,9 @@ class GroupRunner:
             if not pending:
                 return final, True, non_saving_stopped
 
+            if cancel_check and cancel_check():
+                return final, False, non_saving_stopped
+
             now_m = time.monotonic()
             for acc_id in pending:
                 if now_m - last_attempt[acc_id] >= 60 or last_attempt[acc_id] == 0.0:
@@ -235,7 +308,9 @@ class GroupRunner:
 
             if now_m >= deadline:
                 return final, False, non_saving_stopped
-            self.sleep_fn(min(poll_seconds, max(0.0, deadline - time.monotonic())))
+            wait_sleep(min(poll_seconds, max(0.0, deadline - time.monotonic())))
+            if cancel_check and cancel_check():
+                return final, False, non_saving_stopped
 
     def _converge_all(
         self,
@@ -330,11 +405,30 @@ class GroupRunner:
 
         self._running_groups[group_id] = trigger
         try:
+            run_gen, cancel_ev = self._get_cancel_token(group_id)
             group = self.db.get_group(group_id, include_secrets=True)
             if not group:
                 return {"ok": False, "error": "轮换组不存在"}
-            if not group["enabled"] and trigger == "schedule":
-                return {"ok": True, "skipped": True, "reason": "轮换组已禁用"}
+            if not group["enabled"]:
+                return {"ok": True, "skipped": True, "reason": "轮换组已关闭"}
+
+            def is_cancelled() -> bool:
+                return self._is_cancelled(group_id, run_gen, cancel_ev)
+
+            def group_sleep(seconds: float) -> None:
+                self._sleep_interruptible(group_id, seconds, run_gen, cancel_ev)
+
+            def _cancelled_result() -> Dict[str, Any]:
+                LOG.info("[%s] 轮换组已关闭，已停止本轮检查", group["name"])
+                return {
+                    "ok": True,
+                    "skipped": True,
+                    "cancelled": True,
+                    "reason": "轮换组已关闭，已停止检查",
+                }
+
+            if is_cancelled():
+                return _cancelled_result()
 
             enabled_accounts = [a for a in group["accounts"] if a["enabled"]]
             if not enabled_accounts:
@@ -364,6 +458,8 @@ class GroupRunner:
             before: Dict[int, InstanceState] = {}
             traffic_errors: Dict[int, str] = {}
             for acc in enabled_accounts:
+                if is_cancelled():
+                    return _cancelled_result()
                 aid = acc["id"]
                 try:
                     traffic[aid] = clients[aid].get_cdt_traffic_gb()
@@ -384,7 +480,12 @@ class GroupRunner:
                     account_errors[str(aid)] = err_str
                     continue
                 account_errors.pop(str(aid), None)
+                if is_cancelled():
+                    return _cancelled_result()
                 before[aid] = clients[aid].describe_instance()
+
+            if is_cancelled():
+                return _cancelled_result()
 
             account_errors = {k: v for k, v in account_errors.items() if k in enabled_id_strs}
             state["account_errors"] = account_errors
@@ -419,8 +520,15 @@ class GroupRunner:
                     )
                     wanted_healthy = {aid: "StoppedSaving" for aid in healthy_clients}
                     final_healthy, converged, non_saving_stopped = self._converge_all_detailed(
-                        healthy_clients, wanted_healthy, verify_timeout, poll_seconds
+                        healthy_clients,
+                        wanted_healthy,
+                        verify_timeout,
+                        poll_seconds,
+                        cancel_check=is_cancelled,
+                        sleep_fn=group_sleep,
                     )
+                    if is_cancelled() and not converged:
+                        return _cancelled_result()
                     for acc in healthy_accounts:
                         aid = acc["id"]
                         st = final_healthy.get(aid, InstanceState())
@@ -551,8 +659,15 @@ class GroupRunner:
 
             if decision.mode == "circuit_breaker":
                 final, converged, non_saving_stopped = self._converge_all_detailed(
-                    healthy_clients, wanted, verify_timeout, poll_seconds
+                    healthy_clients,
+                    wanted,
+                    verify_timeout,
+                    poll_seconds,
+                    cancel_check=is_cancelled,
+                    sleep_fn=group_sleep,
                 )
+                if is_cancelled() and not converged:
+                    return _cancelled_result()
             else:
                 assert decision.active_account_id is not None
                 active_id = decision.active_account_id
@@ -562,12 +677,22 @@ class GroupRunner:
 
                 # Stage 1: bring new active instance up without touching old running instances
                 active_state, active_ready = self._wait_for_instance(
-                    group, healthy_clients[active_id], "Running", verify_timeout, poll_seconds
+                    group,
+                    healthy_clients[active_id],
+                    "Running",
+                    verify_timeout,
+                    poll_seconds,
+                    cancel_check=is_cancelled,
+                    sleep_fn=group_sleep,
                 )
+                if is_cancelled():
+                    return _cancelled_result()
                 final = {
                     aid: (active_state if aid == active_id else healthy_clients[aid].describe_instance())
                     for aid in healthy_clients
                 }
+                if is_cancelled():
+                    return _cancelled_result()
 
                 if active_ready:
                     active_ip = active_state.public_ip
@@ -632,14 +757,25 @@ class GroupRunner:
                                 old_names,
                                 handover_grace,
                             )
-                            self.sleep_fn(handover_grace)
+                            group_sleep(handover_grace)
+                            if is_cancelled():
+                                return _cancelled_result()
 
                         active_after_grace = healthy_clients[active_id].describe_instance()
+                        if is_cancelled():
+                            return _cancelled_result()
                         ip_stable = (not cf_enabled) or (active_after_grace.public_ip == ddns_result.ip)
                         if self._active_ready(group, active_after_grace) and ip_stable:
                             final, converged, non_saving_stopped = self._converge_all_detailed(
-                                healthy_clients, wanted, verify_timeout, poll_seconds
+                                healthy_clients,
+                                wanted,
+                                verify_timeout,
+                                poll_seconds,
+                                cancel_check=is_cancelled,
+                                sleep_fn=group_sleep,
                             )
+                            if is_cancelled() and not converged:
+                                return _cancelled_result()
                         else:
                             LOG.error(
                                 "[%s] DNS 缓冲期后新实例不稳定或 IP 变化，保留旧实例不执行停机",
@@ -655,8 +791,15 @@ class GroupRunner:
                             }
                     elif not old_running_ids and ddns_result.ok:
                         final, converged, non_saving_stopped = self._converge_all_detailed(
-                            healthy_clients, wanted, verify_timeout, poll_seconds
+                            healthy_clients,
+                            wanted,
+                            verify_timeout,
+                            poll_seconds,
+                            cancel_check=is_cancelled,
+                            sleep_fn=group_sleep,
                         )
+                        if is_cancelled() and not converged:
+                            return _cancelled_result()
                     elif old_running_ids:
                         LOG.error("[%s] DDNS 失败，保留旧实例不执行 StopCharging", group["name"])
                 else:

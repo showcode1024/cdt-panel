@@ -7,6 +7,8 @@
     activeTab: "groups",
     logMode: "events",
     pollTimer: null,
+    transitionPollTimer: null,
+    transitionPollTries: 0,
     draggingGroupId: null,
     dragTarget: null,
     reorderingGroups: false,
@@ -406,7 +408,52 @@
   $("sidebar-backdrop")?.addEventListener("click", () => setSidebarOpen(false));
 
   // ---------- Auth ----------
+  function clearTransitionPoll() {
+    if (state.transitionPollTimer) {
+      clearTimeout(state.transitionPollTimer);
+      state.transitionPollTimer = null;
+    }
+    state.transitionPollTries = 0;
+  }
+
+  function hasTransitionalAccount(data) {
+    for (const g of data?.groups || []) {
+      for (const a of g.accounts || []) {
+        if (a.last_status === "Starting" || a.last_status === "Stopping") {
+          return true;
+        }
+      }
+    }
+    return false;
+  }
+
+  function scheduleTransitionPoll(resetTries = true) {
+    if (resetTries) state.transitionPollTries = 0;
+    if (state.transitionPollTimer) {
+      clearTimeout(state.transitionPollTimer);
+      state.transitionPollTimer = null;
+    }
+    if (!state.overview || !hasTransitionalAccount(state.overview)) return;
+    if (state.transitionPollTries >= 18) return;
+    state.transitionPollTimer = setTimeout(async () => {
+      state.transitionPollTimer = null;
+      state.transitionPollTries += 1;
+      if (
+        state.activeTab === "groups" &&
+        state.draggingGroupId === null &&
+        !state.reorderingGroups &&
+        !document.querySelector("#groups-container details.menu[open], .modal:not(.hidden)")
+      ) {
+        await loadOverview(true);
+      }
+      if (state.overview && hasTransitionalAccount(state.overview) && state.transitionPollTries < 18) {
+        scheduleTransitionPoll(false);
+      }
+    }, 3500);
+  }
+
   function showAuth(needsSetup) {
+    clearTransitionPoll();
     if (state.pollTimer) {
       clearInterval(state.pollTimer);
       state.pollTimer = null;
@@ -602,12 +649,12 @@
 
   function groupAlertTag(group) {
     const mode = group.runtime_state?.mode;
-    if (group.is_running_check) return `<span class="status-pill pill-blue">巡检中</span>`;
+    if (!group.enabled) return `<span class="status-pill pill-muted">已关闭</span>`;
+    if (group.is_running_check) return `<span class="status-pill pill-blue">检查中</span>`;
     if (mode === "failover") return `<span class="status-pill pill-orange">故障转移</span>`;
     if (mode === "circuit_breaker" || mode === "circuit_breaker_pending") {
       return `<span class="status-pill pill-red">已熔断</span>`;
     }
-    if (!group.enabled) return `<span class="status-pill pill-muted">已暂停</span>`;
     return "";
   }
 
@@ -699,11 +746,13 @@
         const hasErr = g.accounts.some((a) => Boolean(a.last_error));
         const hasRunning = g.accounts.some((a) => a.last_status === "Running");
         let groupDotCls = "dot-muted";
-        if (mode === "circuit_breaker" || mode === "circuit_breaker_pending" || hasErr) {
+        if (!g.enabled) {
+          groupDotCls = "dot-muted";
+        } else if (mode === "circuit_breaker" || mode === "circuit_breaker_pending" || hasErr) {
           groupDotCls = "dot-red";
         } else if (mode === "failover" || pinned) {
           groupDotCls = "dot-orange";
-        } else if (g.enabled && hasRunning) {
+        } else if (hasRunning) {
           groupDotCls = "dot-green dot-live";
         }
 
@@ -733,10 +782,22 @@
                   rowDotCls = "dot-green dot-live";
                   pillCls = "pill-green";
                   statusText = "运行中";
+                } else if (a.last_status === "Starting") {
+                  rowDotCls = "dot-orange";
+                  pillCls = "pill-blue";
+                  statusText = "开机中";
+                } else if (a.last_status === "Stopping") {
+                  rowDotCls = "dot-orange";
+                  pillCls = "pill-orange";
+                  statusText = "关机中";
                 } else if (a.last_status === "Stopped" && a.last_stopped_mode === "StopCharging") {
                   rowDotCls = "dot-muted";
                   pillCls = "pill-muted";
                   statusText = "节省停机";
+                } else if (a.last_status === "Stopped") {
+                  rowDotCls = "dot-muted";
+                  pillCls = "pill-muted";
+                  statusText = "已关机";
                 }
 
                 const trafficTextCls = hasIssue ? "danger" : "ok";
@@ -772,6 +833,11 @@
                     <div class="traffic-bar"><div class="traffic-fill ${barCls}" style="width:${pct}%"></div></div>
                   </div>
                   <div class="row-actions">
+                    <div class="acc-power-seg" role="group" aria-label="服务器电源控制">
+                      <button type="button" class="acc-power-btn acc-power-on" data-act="power-on" data-gid="${g.id}" data-aid="${a.id}" title="开机">开机</button>
+                      <span class="order-seg-sep" aria-hidden="true"></span>
+                      <button type="button" class="acc-power-btn acc-power-off" data-act="power-off" data-gid="${g.id}" data-aid="${a.id}" title="节省停机（关机）">关机</button>
+                    </div>
                     <button class="btn btn-outline btn-xs" data-act="pin" data-gid="${g.id}" data-aid="${a.id}" ${!a.enabled ? 'disabled title="请先启用该账号"' : ""}>切换</button>
                     <button class="btn btn-ghost btn-xs" data-act="edit-acc" data-gid="${g.id}" data-aid="${a.id}">编辑</button>
                     <details class="menu">
@@ -808,7 +874,11 @@
                     </div>`
                   : ""
               }
-              <button class="btn btn-ghost btn-sm" data-act="run-group" data-gid="${g.id}">巡检</button>
+              <div class="group-power-seg" role="group" aria-label="轮换组检查开关">
+                <button type="button" class="group-power-btn ${g.enabled ? "is-active-on" : ""}" data-act="enable-group" data-gid="${g.id}" aria-pressed="${g.enabled}">开启</button>
+                <span class="order-seg-sep" aria-hidden="true"></span>
+                <button type="button" class="group-power-btn ${!g.enabled ? "is-active-off" : ""}" data-act="disable-group" data-gid="${g.id}" aria-pressed="${!g.enabled}">关闭</button>
+              </div>
               <button class="btn btn-ghost btn-sm" data-act="edit-group" data-gid="${g.id}">编辑</button>
               <button class="btn btn-outline btn-sm" data-act="add-acc" data-gid="${g.id}">+ 账号</button>
               <details class="menu">
@@ -888,12 +958,56 @@
           [newIds[idx], newIds[targetIdx]] = [newIds[targetIdx], newIds[idx]];
           await commitGroupOrder(newIds);
         }
-      } else if (act === "run-group") {
-        await withButtonBusy(btn, async () => {
-          const res = await api(`/api/groups/${gid}/run`, { method: "POST" });
-          toast(res.message || "已触发巡检", res.ok ? "ok" : "info");
-          setTimeout(() => loadOverview(true), 1200);
+      } else if (act === "enable-group" || act === "disable-group") {
+        const targetEnabled = act === "enable-group";
+        const grp = state.overview?.groups?.find((x) => x.id === gid);
+        if (grp && grp.enabled === targetEnabled) return;
+        const seg = btn.closest(".group-power-seg");
+        const segBtns = seg ? Array.from(seg.querySelectorAll("button")) : [btn];
+        segBtns.forEach((b) => {
+          b.disabled = true;
         });
+        try {
+          const res = await api(`/api/groups/${gid}/enabled`, {
+            method: "POST",
+            body: JSON.stringify({ enabled: targetEnabled }),
+          });
+          toast(
+            res.message || (targetEnabled ? "已开启轮换组检查" : "已关闭轮换组检查"),
+            "ok"
+          );
+          await loadOverview(true);
+          if (targetEnabled && res.triggered) {
+            setTimeout(() => loadOverview(true), 1500);
+          }
+        } finally {
+          segBtns.forEach((b) => {
+            b.disabled = false;
+          });
+        }
+      } else if (act === "power-on" || act === "power-off") {
+        const powerAction = act === "power-on" ? "start" : "stop";
+        const seg = btn.closest(".acc-power-seg");
+        const segBtns = seg ? Array.from(seg.querySelectorAll("button")) : [btn];
+        segBtns.forEach((b) => {
+          b.disabled = true;
+        });
+        btn.classList.add("is-busy");
+        toast(powerAction === "start" ? "正在发送开机指令..." : "正在发送关机指令...", "info");
+        try {
+          const res = await api(`/api/accounts/${aid}/power`, {
+            method: "POST",
+            body: JSON.stringify({ action: powerAction }),
+          });
+          toast(res.detail || (res.ok ? "操作成功" : "操作失败"), res.ok ? "ok" : "err");
+          await loadOverview(true);
+          scheduleTransitionPoll(true);
+        } finally {
+          btn.classList.remove("is-busy");
+          segBtns.forEach((b) => {
+            b.disabled = false;
+          });
+        }
       } else if (act === "add-acc") {
         openAccountModal(gid, null);
       } else if (act === "edit-acc") {

@@ -117,6 +117,15 @@ class PinAccountPayload(BaseModel):
     run_immediately: bool = True
 
 
+class GroupEnabledPayload(BaseModel):
+    enabled: bool
+    run_immediately: Optional[bool] = None
+
+
+class AccountPowerPayload(BaseModel):
+    action: str  # start | stop
+
+
 class ReorderGroupsPayload(BaseModel):
     group_ids: List[int] = Field(min_length=1)
 
@@ -432,28 +441,88 @@ def create_app(
         _: Dict[str, Any] = Depends(require_auth),
     ) -> Dict[str, Any]:
         _validate_group_payload(payload)
+        existing = db.get_group(group_id, include_secrets=False)
+        if not existing:
+            raise HTTPException(status_code=404, detail="轮换组不存在")
+        was_enabled = bool(existing["enabled"])
         try:
             group = db.update_group(group_id, payload.model_dump())
         except sqlite3.IntegrityError:
             raise HTTPException(status_code=400, detail="已存在同名轮换组")
         if not group:
             raise HTTPException(status_code=404, detail="轮换组不存在")
+        if not group["enabled"]:
+            scheduler.stop_group(group_id)
+        elif not was_enabled and group["enabled"]:
+            scheduler.resume_group(group_id)
+        group["is_running_check"] = runner.is_group_running(group_id)
         return group
 
     @app.delete("/api/groups/{group_id}")
     def delete_group(group_id: int, _: Dict[str, Any] = Depends(require_auth)) -> Dict[str, Any]:
+        scheduler.stop_group(group_id)
         if not db.delete_group(group_id):
             raise HTTPException(status_code=404, detail="轮换组不存在")
         return {"ok": True}
 
+    @app.post("/api/groups/{group_id}/enabled")
+    def set_group_enabled(
+        group_id: int,
+        payload: GroupEnabledPayload,
+        _: Dict[str, Any] = Depends(require_auth),
+    ) -> Dict[str, Any]:
+        existing = db.get_group(group_id, include_secrets=False)
+        if not existing:
+            raise HTTPException(status_code=404, detail="轮换组不存在")
+        updated = db.set_group_enabled(group_id, payload.enabled)
+        if not updated:
+            raise HTTPException(status_code=404, detail="轮换组不存在")
+        changed = bool(existing["enabled"]) != bool(updated["enabled"])
+        triggered = False
+        if updated["enabled"]:
+            triggered = scheduler.resume_group(group_id, trigger_now=payload.run_immediately)
+            if changed:
+                LOG.info("轮换组「%s」已开启检查", updated["name"])
+                db.record_event(
+                    group_id=group_id,
+                    group_name=updated["name"],
+                    level="INFO",
+                    event_type="group_enabled",
+                    summary=f"已开启轮换组检查：{updated['name']}",
+                )
+            message = "已开启该轮换组，正在开始检查" if triggered else "已开启该轮换组"
+        else:
+            scheduler.stop_group(group_id)
+            if changed:
+                LOG.info("轮换组「%s」已关闭，已停止检查", updated["name"])
+                db.record_event(
+                    group_id=group_id,
+                    group_name=updated["name"],
+                    level="INFO",
+                    event_type="group_disabled",
+                    summary=f"已关闭轮换组检查：{updated['name']}",
+                )
+            message = "已关闭该轮换组，已停止检查"
+        updated["is_running_check"] = runner.is_group_running(group_id)
+        return {
+            "ok": True,
+            "enabled": bool(updated["enabled"]),
+            "triggered": triggered,
+            "group": updated,
+            "message": message,
+        }
+
     @app.post("/api/groups/{group_id}/run")
     def run_group_now(group_id: int, _: Dict[str, Any] = Depends(require_auth)) -> Dict[str, Any]:
-        if not db.get_group(group_id):
+        group = db.get_group(group_id)
+        if not group:
             raise HTTPException(status_code=404, detail="轮换组不存在")
+        if not group["enabled"]:
+            return {"ok": False, "message": "该轮换组已关闭，请先开启后再执行检查"}
         started = scheduler.trigger_group_now(group_id, trigger="manual")
         if not started:
             return {"ok": False, "message": "该轮换组正在执行巡检中，请稍候"}
-        return {"ok": True, "message": "已触发后台立即巡检"}
+        return {"ok": True, "message": "已触发后台立即检查"}
 
     @app.post("/api/groups/{group_id}/pin")
     def pin_group_account(
@@ -473,19 +542,26 @@ def create_app(
         updated = db.set_group_manual_active(group_id, payload.account_id)
         triggered = False
         if payload.run_immediately:
-            triggered = scheduler.trigger_group_now(group_id, trigger="manual")
-            if payload.account_id is not None:
+            if not updated or not updated["enabled"]:
                 message = (
-                    "已切换并锁定"
-                    if triggered
-                    else "已保存锁定状态，该轮换组当前正在巡检中，将在本轮结束后生效"
+                    "已保存锁定状态，当前轮换组已关闭，开启后生效"
+                    if payload.account_id is not None
+                    else "已恢复自动轮换，当前轮换组已关闭，开启后生效"
                 )
             else:
-                message = (
-                    "已恢复自动轮换"
-                    if triggered
-                    else "已恢复自动轮换，该轮换组当前正在巡检中，将在本轮结束后生效"
-                )
+                triggered = scheduler.trigger_group_now(group_id, trigger="manual")
+                if payload.account_id is not None:
+                    message = (
+                        "已切换并锁定"
+                        if triggered
+                        else "已保存锁定状态，该轮换组当前正在巡检中，将在本轮结束后生效"
+                    )
+                else:
+                    message = (
+                        "已恢复自动轮换"
+                        if triggered
+                        else "已恢复自动轮换，该轮换组当前正在巡检中，将在本轮结束后生效"
+                    )
         else:
             message = "已保存锁定状态" if payload.account_id is not None else "已恢复自动轮换"
         return {"ok": True, "group": updated, "triggered": triggered, "message": message}
@@ -587,6 +663,112 @@ def create_app(
         if not acc:
             raise HTTPException(status_code=404, detail="账号不存在")
         return {"access_key_secret": acc["access_key_secret"]}
+
+    def _save_power_telemetry(account_id: int, state: Any, *, override_status: Optional[str] = None) -> None:
+        db.update_account_telemetry(
+            account_id,
+            status=override_status or state.status,
+            stopped_mode=state.stopped_mode,
+            public_ip=state.public_ip,
+            spot_strategy=state.spot_strategy,
+            error=None,
+            preserve_existing=True,
+        )
+
+    @app.post("/api/accounts/{account_id}/power")
+    def power_account(
+        account_id: int,
+        payload: AccountPowerPayload,
+        _: Dict[str, Any] = Depends(require_auth),
+    ) -> Dict[str, Any]:
+        raw_action = (payload.action or "").strip().lower()
+        if raw_action in {"start", "on"}:
+            action = "start"
+        elif raw_action in {"stop", "off"}:
+            action = "stop"
+        else:
+            raise HTTPException(status_code=400, detail="无效的电源操作，仅支持 start 或 stop")
+
+        acc = db.get_account(account_id, include_secrets=True)
+        if not acc:
+            raise HTTPException(status_code=404, detail="账号不存在")
+        group = db.get_group(acc["group_id"], include_secrets=False)
+        client = runner.client_factory(acc)
+        label = acc["label"]
+
+        state = client.describe_instance()
+        if state.error:
+            db.update_account_telemetry(account_id, error=state.error, preserve_existing=True)
+            return {"ok": False, "status": state.status, "detail": f"查询实例状态失败: {state.error}"}
+
+        def _ok_reply(detail: str, st: Any, *, already: bool = False, status_override: Optional[str] = None) -> Dict[str, Any]:
+            resolved_status = status_override or st.status
+            _save_power_telemetry(account_id, st, override_status=resolved_status)
+            return {
+                "ok": True,
+                "already": already,
+                "status": resolved_status,
+                "stopped_mode": st.stopped_mode,
+                "public_ip": st.public_ip,
+                "detail": detail,
+            }
+
+        if action == "start":
+            if state.running:
+                ip_note = f" ({state.public_ip})" if state.public_ip else ""
+                return _ok_reply(f"「{label}」当前已在运行中{ip_note}", state, already=True)
+            if state.status == "Starting":
+                if scheduler.is_running:
+                    scheduler.watch_account_state(account_id, "Running")
+                return _ok_reply(f"「{label}」正在开机中，请稍候", state, already=True)
+            if state.status != "Stopped":
+                _save_power_telemetry(account_id, state)
+                return {"ok": False, "status": state.status, "detail": f"「{label}」当前状态为 {state.status or '未知'}，暂无法开机"}
+            if not client.start_instance(state):
+                err_detail = getattr(client, "last_error", None) or "下发开机请求失败，请检查账号权限或实例状态"
+                db.update_account_telemetry(account_id, error=err_detail, preserve_existing=True)
+                return {"ok": False, "status": state.status, "detail": f"「{label}」开机失败: {err_detail}"}
+            target_state, fallback_status = "Running", "Starting"
+            event_type, event_word = "manual_power_on", "开机"
+            hint = ""
+        else:
+            if state.stopped_saving:
+                return _ok_reply(f"「{label}」已处于节省停机状态", state, already=True)
+            if state.status == "Stopped":
+                return _ok_reply(f"「{label}」当前已关机（{state.stopped_mode or 'Stopped'}）", state, already=True)
+            if state.status == "Stopping":
+                if scheduler.is_running:
+                    scheduler.watch_account_state(account_id, "Stopped")
+                return _ok_reply(f"「{label}」正在关机中，请稍候", state, already=True)
+            if state.status != "Running":
+                _save_power_telemetry(account_id, state)
+                return {"ok": False, "status": state.status, "detail": f"「{label}」当前状态为 {state.status or '未知'}，暂无法关机"}
+            if not client.stop_instance_saving(state):
+                err_detail = getattr(client, "last_error", None) or "下发节省停机请求失败，请检查账号权限或实例配置"
+                db.update_account_telemetry(account_id, error=err_detail, preserve_existing=True)
+                return {"ok": False, "status": state.status, "detail": f"「{label}」关机失败: {err_detail}"}
+            target_state, fallback_status = "Stopped", "Stopping"
+            event_type, event_word = "manual_power_off", "节省停机"
+            hint = (
+                "（所属轮换组已开启，下次检查可能按规则重新调整）"
+                if (group and group["enabled"] and acc["enabled"])
+                else ""
+            )
+
+        after = client.describe_instance()
+        ref_state = state if after.error else after
+        final_status = (after.status if not after.error and after.status else None) or fallback_status
+        db.record_event(
+            group_id=acc["group_id"],
+            group_name=group["name"] if group else "",
+            level="INFO",
+            event_type=event_type,
+            summary=f"手动{'开机' if action == 'start' else '关机'} -> {label}",
+            detail=f"实例 {acc['instance_id']} 已下发{event_word}指令（当前状态：{final_status}）",
+        )
+        if scheduler.is_running and final_status != target_state:
+            scheduler.watch_account_state(account_id, target_state)
+        return _ok_reply(f"已向「{label}」下发{event_word}指令{hint}", ref_state, status_override=final_status)
 
     @app.post("/api/accounts/{account_id}/test")
     def test_account(account_id: int, _: Dict[str, Any] = Depends(require_auth)) -> Dict[str, Any]:
