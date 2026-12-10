@@ -140,17 +140,17 @@ class _FakePowerClient:
         return True
 
 
-def test_version_is_1_2_0(tmp_path: Path):
-    assert __version__ == "1.2.0"
+def test_version_is_1_2_1(tmp_path: Path):
+    assert __version__ == "1.2.1"
     client = _make_authed_client(tmp_path)
-    assert client.get("/api/health").json()["version"] == "1.2.0"
-    assert client.get("/api/auth/status").json()["version"] == "1.2.0"
+    assert client.get("/api/health").json()["version"] == "1.2.1"
+    assert client.get("/api/auth/status").json()["version"] == "1.2.1"
 
     static_index = (Path(__file__).resolve().parent.parent / "app" / "static" / "index.html").read_text(
         encoding="utf-8"
     )
-    assert "v1.2.0" in static_index
-    assert "v1.1.1" not in static_index
+    assert "v1.2.1" in static_index
+    assert "v1.2.0" not in static_index
 
 
 def test_group_enabled_toggle_api_stops_and_resumes_checks(tmp_path: Path):
@@ -439,7 +439,7 @@ def test_account_power_start_and_stop_api(tmp_path: Path):
     assert b_stop["status"] == "Stopping"
     assert state_map[aid]["stop_calls"] == 1
 
-    # 5. Simulate Stopped (StopCharging) -> stop returns already=True
+    # 5. Simulate Stopped (StopCharging) -> stop returns already=True and clears stale IP
     state_map[aid]["status"] = "Stopped"
     state_map[aid]["stopped_mode"] = "StopCharging"
     state_map[aid]["ip"] = None
@@ -447,6 +447,10 @@ def test_account_power_start_and_stop_api(tmp_path: Path):
     assert r_already_stopped.json()["ok"] is True
     assert r_already_stopped.json()["already"] is True
     assert state_map[aid]["stop_calls"] == 1
+    acc_stopped = db.get_account(aid)
+    assert acc_stopped is not None
+    assert acc_stopped["last_public_ip"] is None
+    assert acc_stopped["last_traffic_gb"] == pytest.approx(42.5)
 
     # 6. Aliyun API failure surfaces clear error detail
     state_map[aid]["status"] = "Running"
@@ -519,13 +523,17 @@ def test_frontend_v1_2_buttons_and_no_inspect_button():
     assert ">开启<" in app_js
     assert ">关闭<" in app_js
 
-    assert 'data-act="power-on"' in app_js
-    assert 'data-act="power-off"' in app_js
-    assert ">开机<" in app_js
-    assert ">关机<" in app_js
+    assert '"power-on"' in app_js
+    assert '"power-off"' in app_js
+    assert "ICONS.play" in app_js
+    assert "ICONS.stop" in app_js
+    assert "acc-power-btn" in app_js
 
     assert ".group-power-seg" in styles_css
-    assert ".acc-power-seg" in styles_css
+    assert ".acc-power-btn" in styles_css
+    assert ".acc-power-btn.is-play" in styles_css
+    assert ".acc-power-btn.is-stop" in styles_css
+    assert styles_css.index(".modal-foot {") < styles_css.index(".modal-foot.modal-foot-static {")
 
     node_bin = shutil.which("node")
     if node_bin:

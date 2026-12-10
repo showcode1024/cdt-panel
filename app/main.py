@@ -672,7 +672,7 @@ def create_app(
             public_ip=state.public_ip,
             spot_strategy=state.spot_strategy,
             error=None,
-            preserve_existing=True,
+            preserve_existing=False,
         )
 
     @app.post("/api/accounts/{account_id}/power")

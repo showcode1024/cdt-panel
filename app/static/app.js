@@ -36,6 +36,8 @@
     arrowDown: `<svg viewBox="0 0 20 20" fill="none" aria-hidden="true"><path d="m5.5 8 4.5 4.5 4.5-4.5" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"/></svg>`,
     copy: `<svg viewBox="0 0 20 20" fill="none" aria-hidden="true"><rect x="7" y="7" width="9" height="9" rx="1.8" stroke="currentColor" stroke-width="1.5"/><path d="M13 7V5.4A1.4 1.4 0 0 0 11.6 4H5.4A1.4 1.4 0 0 0 4 5.4v6.2A1.4 1.4 0 0 0 5.4 13H7" stroke="currentColor" stroke-width="1.5"/></svg>`,
     check: `<svg viewBox="0 0 20 20" fill="none" aria-hidden="true"><path d="m4.8 10.4 3.4 3.4 7-7.4" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg>`,
+    play: `<svg viewBox="0 0 20 20" fill="none" aria-hidden="true"><path d="M7.2 4.9 15.6 10 7.2 15.1V4.9Z" fill="currentColor" stroke="currentColor" stroke-width="2" stroke-linejoin="round"/></svg>`,
+    stop: `<svg viewBox="0 0 20 20" fill="none" aria-hidden="true"><rect x="5.5" y="5.5" width="9" height="9" rx="2.3" fill="currentColor"/></svg>`,
   };
 
   // ---------- Theme (Apple iOS Light Default + Dark Mode) ----------
@@ -801,6 +803,33 @@
                 }
 
                 const trafficTextCls = hasIssue ? "danger" : "ok";
+                const isRunning = a.last_status === "Running";
+                const isStarting = a.last_status === "Starting";
+                const isStopping = a.last_status === "Stopping";
+                const powerDisabled = isStarting || isStopping;
+                const powerAct = isRunning ? "power-off" : "power-on";
+                const powerIcon = isRunning || isStopping ? ICONS.stop : ICONS.play;
+                const powerStateCls = isStarting
+                  ? "is-starting"
+                  : isStopping
+                    ? "is-stopping"
+                    : isRunning
+                      ? "is-stop"
+                      : "is-play";
+                const powerTip = isStarting
+                  ? "正在开机中"
+                  : isStopping
+                    ? "正在关机中"
+                    : isRunning
+                      ? "关机"
+                      : "开机";
+                const powerAria = isStarting
+                  ? `${a.label} 正在开机中`
+                  : isStopping
+                    ? `${a.label} 正在关机中`
+                    : isRunning
+                      ? `关机 ${a.label}`
+                      : `开机 ${a.label}`;
 
                 return `
                 <div class="account-row ${!a.enabled ? "is-disabled" : ""}" data-testid="account-row-${a.id}">
@@ -833,11 +862,6 @@
                     <div class="traffic-bar"><div class="traffic-fill ${barCls}" style="width:${pct}%"></div></div>
                   </div>
                   <div class="row-actions">
-                    <div class="acc-power-seg" role="group" aria-label="服务器电源控制">
-                      <button type="button" class="acc-power-btn acc-power-on" data-act="power-on" data-gid="${g.id}" data-aid="${a.id}" title="开机">开机</button>
-                      <span class="order-seg-sep" aria-hidden="true"></span>
-                      <button type="button" class="acc-power-btn acc-power-off" data-act="power-off" data-gid="${g.id}" data-aid="${a.id}" title="节省停机（关机）">关机</button>
-                    </div>
                     <button class="btn btn-outline btn-xs" data-act="pin" data-gid="${g.id}" data-aid="${a.id}" ${!a.enabled ? 'disabled title="请先启用该账号"' : ""}>切换</button>
                     <button class="btn btn-ghost btn-xs" data-act="edit-acc" data-gid="${g.id}" data-aid="${a.id}">编辑</button>
                     <details class="menu">
@@ -848,6 +872,7 @@
                         <button class="menu-item text-danger" data-act="del-acc" data-aid="${a.id}">删除账号</button>
                       </div>
                     </details>
+                    <button type="button" class="acc-power-btn ${powerStateCls}" data-act="${powerAct}" data-gid="${g.id}" data-aid="${a.id}" data-tip="${esc(powerTip)}" aria-label="${esc(powerAria)}" ${powerDisabled ? "disabled" : ""}>${powerIcon}</button>
                   </div>
                 </div>`;
               })
@@ -875,9 +900,8 @@
                   : ""
               }
               <div class="group-power-seg" role="group" aria-label="轮换组检查开关">
-                <button type="button" class="group-power-btn ${g.enabled ? "is-active-on" : ""}" data-act="enable-group" data-gid="${g.id}" aria-pressed="${g.enabled}">开启</button>
-                <span class="order-seg-sep" aria-hidden="true"></span>
-                <button type="button" class="group-power-btn ${!g.enabled ? "is-active-off" : ""}" data-act="disable-group" data-gid="${g.id}" aria-pressed="${!g.enabled}">关闭</button>
+                <button type="button" class="group-power-btn ${g.enabled ? "is-active is-active-on" : ""}" data-act="enable-group" data-gid="${g.id}" aria-pressed="${g.enabled}"><span class="group-power-dot" aria-hidden="true"></span><span>开启</span></button>
+                <button type="button" class="group-power-btn ${!g.enabled ? "is-active is-active-off" : ""}" data-act="disable-group" data-gid="${g.id}" aria-pressed="${!g.enabled}">关闭</button>
               </div>
               <button class="btn btn-ghost btn-sm" data-act="edit-group" data-gid="${g.id}">编辑</button>
               <button class="btn btn-outline btn-sm" data-act="add-acc" data-gid="${g.id}">+ 账号</button>
@@ -987,14 +1011,8 @@
         }
       } else if (act === "power-on" || act === "power-off") {
         const powerAction = act === "power-on" ? "start" : "stop";
-        const seg = btn.closest(".acc-power-seg");
-        const segBtns = seg ? Array.from(seg.querySelectorAll("button")) : [btn];
-        segBtns.forEach((b) => {
-          b.disabled = true;
-        });
-        btn.classList.add("is-busy");
-        toast(powerAction === "start" ? "正在发送开机指令..." : "正在发送关机指令...", "info");
-        try {
+        await withButtonBusy(btn, async () => {
+          toast(powerAction === "start" ? "正在发送开机指令..." : "正在发送关机指令...", "info");
           const res = await api(`/api/accounts/${aid}/power`, {
             method: "POST",
             body: JSON.stringify({ action: powerAction }),
@@ -1002,12 +1020,7 @@
           toast(res.detail || (res.ok ? "操作成功" : "操作失败"), res.ok ? "ok" : "err");
           await loadOverview(true);
           scheduleTransitionPoll(true);
-        } finally {
-          btn.classList.remove("is-busy");
-          segBtns.forEach((b) => {
-            b.disabled = false;
-          });
-        }
+        });
       } else if (act === "add-acc") {
         openAccountModal(gid, null);
       } else if (act === "edit-acc") {

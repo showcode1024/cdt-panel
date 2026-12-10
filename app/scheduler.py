@@ -116,7 +116,7 @@ class PanelScheduler:
                     public_ip=st.public_ip,
                     spot_strategy=st.spot_strategy,
                     error=None,
-                    preserve_existing=True,
+                    preserve_existing=False,
                 )
                 if target == "Running" and st.status == "Running":
                     break
