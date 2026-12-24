@@ -1419,6 +1419,7 @@ summary:focus-visible {
   transition: background-color 0.12s;
 }
 .menu-item:hover { background: var(--surface-fill); }
+.menu-item.is-active { font-weight: 600; background: var(--surface-fill); }
 .menu-sep { height: 1px; background: var(--divider); margin: 4px 6px; }
 
 /* ---------- Logs & Activity Stream ---------- */

@@ -81,7 +81,7 @@ class GroupPayload(BaseModel):
     name: str = Field(min_length=1, max_length=100)
     enabled: bool = True
     timezone: str = "Asia/Shanghai"
-    schedule_mode: str = "time_rules"  # time_rules | round_robin_days
+    schedule_mode: str = "time_rules"  # time_rules | monthly_split | round_robin_days
     round_robin_days: int = Field(default=1, ge=1, le=365)
     round_robin_anchor: str = "2026-01-01"
     check_interval_seconds: int = Field(default=60, ge=15, le=3600)
@@ -130,6 +130,12 @@ class ReorderGroupsPayload(BaseModel):
     group_ids: List[int] = Field(min_length=1)
 
 
+class ScheduleStrategyPayload(BaseModel):
+    strategy: str  # daily_split | monthly_split | round_robin_days
+    round_robin_days: Optional[int] = Field(default=None, ge=1, le=365)
+    round_robin_anchor: Optional[str] = None
+
+
 class ImportEnvPayload(BaseModel):
     group_name: str = Field(min_length=1, max_length=100)
     env_text: str = Field(min_length=10)
@@ -163,7 +169,7 @@ class TemplatePreviewPayload(BaseModel):
 def _validate_group_payload(payload: GroupPayload) -> None:
     if not payload.name.strip():
         raise HTTPException(status_code=400, detail="轮换组名称不能为空")
-    if payload.schedule_mode not in {"time_rules", "round_robin_days"}:
+    if payload.schedule_mode not in {"time_rules", "monthly_split", "round_robin_days"}:
         raise HTTPException(status_code=400, detail="排班模式无效")
     tz_text = payload.timezone.strip()
     if not tz_text:
@@ -576,6 +582,42 @@ def create_app(
         group = db.auto_split_group_schedules(group_id)
         if not group:
             raise HTTPException(status_code=404, detail="轮换组不存在")
+        group["is_running_check"] = runner.is_group_running(group_id)
+        return group
+
+    @app.post("/api/groups/{group_id}/strategy")
+    def apply_group_strategy(
+        group_id: int,
+        payload: ScheduleStrategyPayload,
+        _: Dict[str, Any] = Depends(require_auth),
+    ) -> Dict[str, Any]:
+        existing = db.get_group(group_id)
+        if not existing:
+            raise HTTPException(status_code=404, detail="轮换组不存在")
+        if not any(a["enabled"] for a in existing["accounts"]):
+            raise HTTPException(status_code=400, detail="组内没有启用的账号，无法应用轮换策略")
+        strategy = (payload.strategy or "").strip()
+        if strategy == "daily_split":
+            group = db.auto_split_group_schedules(group_id)
+        elif strategy == "monthly_split":
+            group = db.apply_monthly_split_strategy(group_id)
+        elif strategy == "round_robin_days":
+            anchor = payload.round_robin_anchor.strip() if payload.round_robin_anchor else None
+            if anchor:
+                try:
+                    date.fromisoformat(anchor)
+                except ValueError:
+                    raise HTTPException(status_code=400, detail="起始日期格式无效，应为 YYYY-MM-DD")
+            group = db.apply_daily_rotation_strategy(
+                group_id,
+                days=payload.round_robin_days,
+                anchor=anchor,
+            )
+        else:
+            raise HTTPException(status_code=400, detail="无效的轮换策略")
+        if not group:
+            raise HTTPException(status_code=404, detail="轮换组不存在")
+        group["is_running_check"] = runner.is_group_running(group_id)
         return group
 
     @app.post("/api/groups/{group_id}/test-cloudflare")

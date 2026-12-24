@@ -872,6 +872,64 @@ class Database:
             )
         return self.get_group(group_id)
 
+    def apply_monthly_split_strategy(self, group_id: int) -> Optional[Dict[str, Any]]:
+        """Switch a group to monthly_split mode (evenly divide each calendar month across enabled accounts)."""
+        group = self.get_group(group_id)
+        if not group:
+            return None
+        enabled_accounts = [a for a in group["accounts"] if a["enabled"]]
+        if not enabled_accounts:
+            return group
+        with self._connect() as conn:
+            conn.execute(
+                "UPDATE rotation_groups SET schedule_mode = 'monthly_split', updated_at = ? WHERE id = ?",
+                (utc_now_iso(), group_id),
+            )
+        return self.get_group(group_id)
+
+    def apply_daily_rotation_strategy(
+        self,
+        group_id: int,
+        *,
+        days: Optional[int] = None,
+        anchor: Optional[str] = None,
+    ) -> Optional[Dict[str, Any]]:
+        """Switch a group to round_robin_days mode (rotate enabled accounts every N calendar days)."""
+        group = self.get_group(group_id)
+        if not group:
+            return None
+        enabled_accounts = [a for a in group["accounts"] if a["enabled"]]
+        if not enabled_accounts:
+            return group
+        target_days = (
+            max(1, int(days))
+            if days is not None
+            else max(1, int(group.get("round_robin_days") or 1))
+        )
+        if anchor and anchor.strip():
+            target_anchor = anchor.strip()
+        elif group.get("schedule_mode") != "round_robin_days":
+            try:
+                tz = ZoneInfo(group.get("timezone") or "Asia/Shanghai")
+            except Exception:
+                tz = ZoneInfo("Asia/Shanghai")
+            target_anchor = datetime.now(tz).date().isoformat()
+        else:
+            target_anchor = (group.get("round_robin_anchor") or "2026-01-01").strip()
+        with self._connect() as conn:
+            conn.execute(
+                """
+                UPDATE rotation_groups
+                SET schedule_mode = 'round_robin_days',
+                    round_robin_days = ?,
+                    round_robin_anchor = ?,
+                    updated_at = ?
+                WHERE id = ?
+                """,
+                (target_days, target_anchor, utc_now_iso(), group_id),
+            )
+        return self.get_group(group_id)
+
     # ---------- Events ----------
 
     def record_event(

@@ -122,7 +122,7 @@
             </span>
             <span class="brand-name">CDT Panel</span>
           </span>
-          <span id="nav-version" class="version-pill mono">v1.2.1</span>
+          <span id="nav-version" class="version-pill mono">v1.3.0</span>
         </div>
         <button id="btn-mobile-close" type="button" class="icon-pill icon-pill-sm mobile-only" aria-label="关闭导航菜单">&times;</button>
       </div>
@@ -468,7 +468,7 @@
                 </svg>
                 <div class="update-row-left">
                   <h2>更新</h2>
-                  <span id="upd-current" class="version-pill mono">v1.2.1</span>
+                  <span id="upd-current" class="version-pill mono">v1.3.0</span>
                   <span id="upd-status-text" class="update-status mono"></span>
                 </div>
               </div>
@@ -507,6 +507,7 @@
             <label for="grp-schedule-mode">排班模式</label>
             <select id="grp-schedule-mode">
               <option value="time_rules">按时间规则</option>
+              <option value="monthly_split">按月均分</option>
               <option value="round_robin_days">按天轮换</option>
             </select>
           </div>
@@ -517,6 +518,10 @@
               <span class="ios-switch-label">启用</span>
             </label>
           </div>
+        </div>
+
+        <div id="grp-monthly-hint" class="field-hint hidden">
+          按当月实际天数（28–31 天）将整月平均分配给组内已启用账号，按优先级顺序自动切换，单账号超限后自动故障转移。
         </div>
 
         <div id="grp-rr-row" class="form-grid hidden">
@@ -664,8 +669,8 @@
                 type="text"
                 required
                 class="mono"
-                value="cn-hongkong"
-                placeholder="选择或输入地域 ID，如 cn-hongkong"
+                value=""
+                placeholder="请选择或输入地域 ID"
                 autocomplete="off"
                 autocorrect="off"
                 autocapitalize="off"

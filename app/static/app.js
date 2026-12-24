@@ -626,9 +626,65 @@
     }
   });
 
+  function getYearMonthInTimezone(tz) {
+    const now = new Date();
+    try {
+      const parts = new Intl.DateTimeFormat("en-US", {
+        timeZone: tz || "Asia/Shanghai",
+        year: "numeric",
+        month: "2-digit",
+      }).formatToParts(now);
+      const year = Number(parts.find((p) => p.type === "year")?.value);
+      const month = Number(parts.find((p) => p.type === "month")?.value);
+      if (year && month) return { year, month };
+    } catch {
+      // Fallback to local clock
+    }
+    return { year: now.getFullYear(), month: now.getMonth() + 1 };
+  }
+
+  function monthlySplitDayRanges(daysInMonth, count) {
+    if (!count || count <= 0) return [];
+    const base = Math.floor(daysInMonth / count);
+    const rem = daysInMonth % count;
+    const ranges = [];
+    let cursor = 1;
+    for (let idx = 0; idx < count; idx++) {
+      const span = base + (idx < rem ? 1 : 0);
+      if (span <= 0) {
+        ranges.push(null);
+      } else {
+        ranges.push([cursor, cursor + span - 1]);
+        cursor += span;
+      }
+    }
+    return ranges;
+  }
+
   function formatSchedule(acc, group) {
+    if (group.schedule_mode === "monthly_split") {
+      if (!acc.enabled) return "已禁用";
+      const enabledOrdered = (group.accounts || [])
+        .filter((a) => a.enabled)
+        .sort(
+          (a, b) =>
+            (Number(a.priority ?? 1) - Number(b.priority ?? 1)) ||
+            (Number(a.id) - Number(b.id))
+        );
+      const idx = enabledOrdered.findIndex((a) => a.id === acc.id);
+      if (idx < 0) return "备用";
+      const { year, month } = getYearMonthInTimezone(group.timezone);
+      const daysInMonth = new Date(year, month, 0).getDate();
+      const ranges = monthlySplitDayRanges(daysInMonth, enabledOrdered.length);
+      const span = ranges[idx];
+      if (!span) return "备用";
+      return span[0] === span[1] ? `本月 ${span[0]} 日` : `本月 ${span[0]}–${span[1]} 日`;
+    }
     if (group.schedule_mode === "round_robin_days") {
-      return `每 ${group.round_robin_days} 天 · #${acc.priority}`;
+      if (!acc.enabled) return "已禁用";
+      return Number(group.round_robin_days) === 1
+        ? `按天轮换 · #${acc.priority}`
+        : `每 ${group.round_robin_days} 天 · #${acc.priority}`;
     }
     const rules = acc.schedules || [];
     if (!rules.length) return "备用";
@@ -757,6 +813,13 @@
         } else if (hasRunning) {
           groupDotCls = "dot-green dot-live";
         }
+
+        const modePill =
+          g.schedule_mode === "monthly_split"
+            ? `<span class="meta-pill">按月均分</span>`
+            : g.schedule_mode === "round_robin_days"
+              ? `<span class="meta-pill">${Number(g.round_robin_days) > 1 ? `每 ${g.round_robin_days} 天轮换` : "按天轮换"}</span>`
+              : "";
 
         const domainPill =
           g.cloudflare_enabled && g.cloudflare_record_name
@@ -887,6 +950,7 @@
               <span class="dot group-dot ${groupDotCls}" aria-hidden="true"></span>
               <h2 class="group-name">${esc(g.name)}</h2>
               ${groupAlertTag(g)}
+              ${modePill}
               ${domainPill}
             </div>
             <div class="actions">
@@ -909,6 +973,9 @@
                 <summary class="icon-pill" aria-label="轮换组操作">${ICONS.dots}</summary>
                 <div class="menu-list">
                   <button class="menu-item" data-act="auto-split" data-gid="${g.id}">均分 24 小时</button>
+                  <button class="menu-item${g.schedule_mode === "monthly_split" ? " is-active" : ""}" data-act="monthly-split" data-gid="${g.id}">按月均分${g.schedule_mode === "monthly_split" ? " ✓" : ""}</button>
+                  <button class="menu-item${g.schedule_mode === "round_robin_days" ? " is-active" : ""}" data-act="daily-rotate" data-gid="${g.id}">按天轮换${g.schedule_mode === "round_robin_days" ? " ✓" : ""}</button>
+                  <div class="menu-sep"></div>
                   ${g.cloudflare_enabled ? `<button class="menu-item" data-act="test-cf" data-gid="${g.id}">测试 Cloudflare</button>` : ""}
                   <button class="menu-item" data-act="test-tg" data-gid="${g.id}">测试 Telegram</button>
                   <div class="menu-sep"></div>
@@ -1069,6 +1136,24 @@
           toast("已均分 24 小时时段", "ok");
           loadOverview();
         });
+      } else if (act === "monthly-split") {
+        await withButtonBusy(btn, async () => {
+          await api(`/api/groups/${gid}/strategy`, {
+            method: "POST",
+            body: JSON.stringify({ strategy: "monthly_split" }),
+          });
+          toast("已切换为按月均分", "ok");
+          loadOverview();
+        });
+      } else if (act === "daily-rotate") {
+        await withButtonBusy(btn, async () => {
+          await api(`/api/groups/${gid}/strategy`, {
+            method: "POST",
+            body: JSON.stringify({ strategy: "round_robin_days" }),
+          });
+          toast("已切换为按天轮换", "ok");
+          loadOverview();
+        });
       } else if (act === "edit-group") {
         const g = state.overview.groups.find((x) => x.id === gid);
         if (g) openGroupModal(g);
@@ -1211,7 +1296,9 @@
   }
 
   function syncRRFields() {
-    $("grp-rr-row").classList.toggle("hidden", $("grp-schedule-mode").value !== "round_robin_days");
+    const mode = $("grp-schedule-mode").value;
+    $("grp-rr-row").classList.toggle("hidden", mode !== "round_robin_days");
+    $("grp-monthly-hint")?.classList.toggle("hidden", mode !== "monthly_split");
   }
   $("grp-schedule-mode").addEventListener("change", syncRRFields);
 
@@ -1224,7 +1311,9 @@
     $("grp-enabled").checked = group ? group.enabled : true;
     $("grp-schedule-mode").value = group ? group.schedule_mode : "time_rules";
     $("grp-rr-days").value = group ? group.round_robin_days : 1;
-    $("grp-rr-anchor").value = group ? group.round_robin_anchor : "2026-01-01";
+    const todayLocal = new Date();
+    const todayStr = `${todayLocal.getFullYear()}-${String(todayLocal.getMonth() + 1).padStart(2, "0")}-${String(todayLocal.getDate()).padStart(2, "0")}`;
+    $("grp-rr-anchor").value = group ? group.round_robin_anchor : todayStr;
     $("grp-threshold").value = group ? group.default_traffic_threshold_gb : 188;
     $("grp-interval").value = group ? group.check_interval_seconds : 60;
     $("grp-dns-grace").value = group ? group.dns_grace_seconds : 180;
@@ -1657,7 +1746,7 @@
     skInput.placeholder = account ? "留空则保持原值" : "";
     skInput.dataset.loaded = account ? "0" : "1";
     $("acc-sk-hint").textContent = account?.has_access_key_secret ? "加载中..." : "";
-    $("acc-region").value = (account && account.region_id) ? account.region_id : "cn-hongkong";
+    $("acc-region").value = (account && account.region_id) ? account.region_id : "";
     closeRegionMenu();
     $("acc-instance").value = account ? account.instance_id : "";
     $("acc-threshold").value = account?.traffic_threshold_gb ?? "";
@@ -1724,13 +1813,20 @@
       });
     }
 
+    const regionId = $("acc-region").value.trim().split(/\s+/)[0] || "";
+    if (!regionId) {
+      toast("请选择或输入地域 ID", "err");
+      $("acc-region").focus();
+      return;
+    }
+
     const thRaw = $("acc-threshold").value.trim();
     const payload = {
       label: $("acc-label").value.trim(),
       priority: Number($("acc-priority").value) || 1,
       enabled: $("acc-enabled").checked,
       access_key_id: $("acc-ak").value.trim(),
-      region_id: $("acc-region").value.trim().split(/\s+/)[0],
+      region_id: regionId,
       instance_id: $("acc-instance").value.trim(),
       traffic_threshold_gb: thRaw ? Number(thRaw) : null,
       schedules,

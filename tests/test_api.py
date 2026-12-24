@@ -152,3 +152,65 @@ def test_auth_groups_accounts_import_and_logs(tmp_path: Path):
 
     reset_tpls = client.post("/api/templates/reset", json={"key": "handover"}).json()
     assert next(t for t in reset_tpls if t["key"] == "handover")["customized"] is False
+
+
+def test_strategy_endpoints_and_empty_region_default(tmp_path: Path):
+    client = _make_client(tmp_path)
+    assert client.post("/api/auth/setup", json={"username": "admin", "password": "secret-password"}).status_code == 200
+
+    # UI defaults: acc-region must be empty (not cn-hongkong) and monthly_split option must exist
+    html = client.get("/").text
+    assert 'value="cn-hongkong"' not in html
+    assert '<option value="monthly_split">按月均分</option>' in html
+    app_js = client.get("/static/app.js").text
+    assert 'account.region_id : ""' in app_js and 'account.region_id : "cn-hongkong"' not in app_js
+    assert 'data-act="monthly-split"' in app_js
+    assert 'data-act="daily-rotate"' in app_js
+
+    g = client.post("/api/groups", json={"name": "策略测试组", "schedule_mode": "monthly_split"}).json()
+    assert g["schedule_mode"] == "monthly_split"
+
+    for idx in range(1, 3):
+        resp = client.post(
+            f"/api/groups/{g['id']}/accounts",
+            json={
+                "label": f"acc{idx}",
+                "priority": idx,
+                "access_key_id": f"LTAI_{idx}",
+                "access_key_secret": f"SEC_{idx}",
+                "region_id": "ap-northeast-1",
+                "instance_id": f"i-jp{idx}",
+            },
+        )
+        assert resp.status_code == 200
+
+    # Switch to round_robin_days via strategy API
+    r_rr = client.post(f"/api/groups/{g['id']}/strategy", json={"strategy": "round_robin_days"})
+    assert r_rr.status_code == 200
+    assert r_rr.json()["schedule_mode"] == "round_robin_days"
+    assert r_rr.json()["round_robin_days"] == 1
+
+    # Switch to monthly_split via strategy API
+    r_ms = client.post(f"/api/groups/{g['id']}/strategy", json={"strategy": "monthly_split"})
+    assert r_ms.status_code == 200
+    assert r_ms.json()["schedule_mode"] == "monthly_split"
+
+    # Switch to daily_split via strategy API
+    r_ds = client.post(f"/api/groups/{g['id']}/strategy", json={"strategy": "daily_split"})
+    assert r_ds.status_code == 200
+    assert r_ds.json()["schedule_mode"] == "time_rules"
+    windows = [(a["schedules"][0]["start_time"], a["schedules"][0]["end_time"]) for a in r_ds.json()["accounts"]]
+    assert windows == [("00:00", "12:00"), ("12:00", "24:00")]
+
+    # Empty region_id must still be rejected by API
+    bad = client.post(
+        f"/api/groups/{g['id']}/accounts",
+        json={
+            "label": "bad",
+            "access_key_id": "LTAI_BAD",
+            "access_key_secret": "SEC_BAD",
+            "region_id": "   ",
+            "instance_id": "i-bad",
+        },
+    )
+    assert bad.status_code == 400

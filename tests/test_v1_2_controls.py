@@ -140,17 +140,17 @@ class _FakePowerClient:
         return True
 
 
-def test_version_is_1_2_1(tmp_path: Path):
-    assert __version__ == "1.2.1"
+def test_version_is_1_3_0(tmp_path: Path):
+    assert __version__ == "1.3.0"
     client = _make_authed_client(tmp_path)
-    assert client.get("/api/health").json()["version"] == "1.2.1"
-    assert client.get("/api/auth/status").json()["version"] == "1.2.1"
+    assert client.get("/api/health").json()["version"] == "1.3.0"
+    assert client.get("/api/auth/status").json()["version"] == "1.3.0"
 
     static_index = (Path(__file__).resolve().parent.parent / "app" / "static" / "index.html").read_text(
         encoding="utf-8"
     )
-    assert "v1.2.1" in static_index
-    assert "v1.2.0" not in static_index
+    assert "v1.3.0" in static_index
+    assert "v1.2.1" not in static_index
 
 
 def test_group_enabled_toggle_api_stops_and_resumes_checks(tmp_path: Path):

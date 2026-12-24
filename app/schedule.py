@@ -6,14 +6,16 @@ Supports:
        - weekdays (1=Mon .. 7=Sun, e.g. '1,2,3,4,5' or '6,7' or '1,2,3,4,5,6,7')
        - days_of_month ('*', 'odd', 'even', or ranges/lists like '1-15', '1,10,20')
   2. round_robin_days: rotate accounts in priority order every N calendar days from an anchor date.
-  3. manual override: pin a specific account until released.
-  4. failover & circuit_breaker: if preferred account exceeds its CDT traffic threshold,
+  3. monthly_split: evenly partition each calendar month (28-31 days) across enabled accounts in priority order.
+  4. manual override: pin a specific account until released.
+  5. failover & circuit_breaker: if preferred account exceeds its CDT traffic threshold,
      automatically fail over to the next enabled account (ordered by priority) under threshold;
      if all enabled accounts exceed threshold, trigger circuit_breaker (stop all).
 """
 
 from __future__ import annotations
 
+import calendar
 import logging
 import re
 from dataclasses import dataclass
@@ -173,6 +175,27 @@ def schedule_rule_matches(rule: Dict[str, Any], now: datetime) -> bool:
     return False
 
 
+def monthly_split_day_ranges(days_in_month: int, count: int) -> List[Optional[Tuple[int, int]]]:
+    """Evenly partition days 1..days_in_month across `count` accounts.
+
+    Uses balanced integer division so every calendar day in a 28/29/30/31-day
+    month belongs to exactly one account and slot lengths differ by at most 1 day.
+    """
+    if count <= 0:
+        return []
+    base, rem = divmod(days_in_month, count)
+    ranges: List[Optional[Tuple[int, int]]] = []
+    cursor = 1
+    for idx in range(count):
+        span = base + (1 if idx < rem else 0)
+        if span <= 0:
+            ranges.append(None)
+        else:
+            ranges.append((cursor, cursor + span - 1))
+            cursor += span
+    return ranges
+
+
 def resolve_preferred_account(
     group: Dict[str, Any],
     enabled_accounts: List[Dict[str, Any]],
@@ -210,10 +233,26 @@ def resolve_preferred_account(
         return ScheduleMatch(
             account_id=acc["id"],
             shift_key=f"rr-{cycle_idx}-acc-{acc['id']}",
-            rule_label=f"每 {step_days} 天轮换",
+            rule_label="按天轮换" if step_days == 1 else f"每 {step_days} 天轮换",
         )
 
-    # 3. Flexible time_rules: check matching rules across enabled accounts
+    # 3. Monthly split: evenly divide current calendar month across enabled accounts
+    if mode == "monthly_split":
+        days_in_month = calendar.monthrange(now.year, now.month)[1]
+        ranges = monthly_split_day_ranges(days_in_month, len(ordered))
+        for acc, span in zip(ordered, ranges):
+            if span is None:
+                continue
+            start_day, end_day = span
+            if start_day <= now.day <= end_day:
+                day_desc = f"{start_day}日" if start_day == end_day else f"{start_day}–{end_day}日"
+                return ScheduleMatch(
+                    account_id=acc["id"],
+                    shift_key=f"monthly-{now.year:04d}-{now.month:02d}-acc-{acc['id']}-{start_day}-{end_day}",
+                    rule_label=f"按月均分（{now.month}月 {day_desc}）",
+                )
+
+    # 4. Flexible time_rules: check matching rules across enabled accounts
     matched_candidates: List[Tuple[int, int, int, Dict[str, Any], Dict[str, Any]]] = []
     for acc in ordered:
         for rule in acc.get("schedules") or []:
